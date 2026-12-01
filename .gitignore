@@ -63,6 +63,7 @@ compile_commands.json
 *.timing
 demo*.mp4
 trt_demo*.mp4
+report1/
 
 # Stage 2 evaluation heavy artifacts (report1/)
 **/engines/
@@ -72,3 +73,4 @@ trt_demo*.mp4
 *.plan
 *.trt
 weights/
+
