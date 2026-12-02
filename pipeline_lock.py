@@ -113,8 +113,14 @@ def resolve_pipeline(cfg, section, script='', verbose=True):
 
 # Các key mà `data_pipeline.py` dùng để sinh dữ liệu. Đổi chúng mà không sinh lại
 # thì dữ liệu cũ và config mới lệch nhau.
-_DATA_KEYS = ('frame_stride', 'num_before_frames', 'num_after_frames',
-              'bbox_padding', 'crop_size')
+_DATA_KEYS = (
+    'frame_stride', 'num_before_frames', 'num_after_frames',
+    'bbox_padding', 'crop_size',
+    'min_area_ratio', 'max_area_ratio', 'min_bbox_area_px', 'min_bbox_side_px',
+    'pad_ratio_max', 'pad_ratio_min', 'min_pad_px',
+    'resize_mode', 'max_context_ar',
+    'min_disappear_frames', 'merge_present_gap', 'min_valid_frames',
+)
 _meta_seen = set()
 
 
@@ -199,16 +205,21 @@ def provenance(cfg):
         if isinstance(cfg.get(s), dict) and cfg[s].get('num_frames') is not None
     }
     return {
-        'num_frames':     tr.get('num_frames'),
+        'num_frames':        tr.get('num_frames'),
         'num_frames_override': runtime_n or None,
-        'frame_stride':   dp.get('frame_stride'),
-        'temporal_type':  tr.get('temporal_type'),
-        'temporal_pool':  tr.get('temporal_pool'),
-        'temporal_pe':    tr.get('temporal_pe'),
-        'backbone':       tr.get('backbone'),
-        'gate':           tr.get('gate', 'rga'),
-        'n_frames_train': tr.get('n_frames_choices', 'fixed'),   # 'fixed' = N cố định
-        'pipeline_lock':  'md/pipeline.md',
+        'frame_stride':      dp.get('frame_stride'),
+        'crop_size':         dp.get('crop_size'),
+        'resize_mode':       dp.get('resize_mode'),
+        'min_area_ratio':    dp.get('min_area_ratio'),
+        'max_area_ratio':    dp.get('max_area_ratio'),
+        'min_bbox_area_px':  dp.get('min_bbox_area_px'),
+        'temporal_type':     tr.get('temporal_type'),
+        'temporal_pool':     tr.get('temporal_pool'),
+        'temporal_pe':       tr.get('temporal_pe'),
+        'backbone':          tr.get('backbone'),
+        'gate':              tr.get('gate', 'rga'),
+        'n_frames_train':    tr.get('n_frames_choices', 'fixed'),   # 'fixed' = N cố định
+        'pipeline_lock':     'md/pipeline.md',
     }
 
 

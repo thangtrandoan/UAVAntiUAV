@@ -28,6 +28,13 @@ from collections import namedtuple
 from torchvision import transforms
 
 from model import UAVReIDNet, load_checkpoint_verbose
+from preprocess_crop import (
+    get_preprocess_cfg,
+    resolve_preprocess_cfg,
+    is_bbox_valid,
+    crop_and_resize_uav,
+    build_eval_transform,
+)
 
 def extract_cnn_feature(model, tensor_frame):
     with torch.no_grad():
@@ -249,10 +256,13 @@ class SeqReIDPipeline:
     T2_SEARCH = "T2_SEARCH"
     T3_VERIFIED = "T3_VERIFIED"
     
-    def __init__(self, model, device, cfg):
+    def __init__(self, model, device, cfg, pp_cfg=None):
         self.model = model
         self.device = device
         self.state = self.T0_INIT
+        self.pp_cfg = pp_cfg or get_preprocess_cfg(cfg)
+        self.min_disappear_frames = max(1, int(self.pp_cfg.get('min_disappear_frames', 5)))
+        self._size_absent_streak = 0
         
         self.stride = cfg.get('stride', 2)
         self.num_frames = cfg.get('num_frames', 16)
@@ -366,6 +376,26 @@ class SeqReIDPipeline:
               f"temporal={temp:.3f} || PRE-BN raw={raw:.3f} -> POST-BN fused={fused_score:.3f} "
               f"(BN delta={raw - fused_score:+.3f})")
         
+    def _flush_memory_bank_before_lost(self, frame_idx):
+        if len(self.sliding_window.features) > 0:
+            # (15/9) BỎ pad bằng cách NHÂN BẢN frame cuối (bước thời gian = 0).
+            # Cửa sổ đã thu với bước = frame_stride; nếu chưa đủ `num_frames` thì
+            # tính trên ĐÚNG số frame đã có MỌI bước chuyển tiếp vẫn = frame_stride.
+            if self.device.type == 'cuda':
+                torch.cuda.synchronize()
+            t0 = time.time()
+            bundle = compute_fused_vector(self.model, self.sliding_window)
+            if self.device.type == 'cuda':
+                torch.cuda.synchronize()
+            self.metrics_mamba_times.append((time.time() - t0) * 1000)
+            if len(self.memory_bank.anchor_bank) < self.memory_bank.max_anchor:
+                self.memory_bank.add_anchor(bundle.visual_mean, bundle.fused_feat, bundle.temporal_token,
+                                            bundle.visual_plain, bundle.raw_feat)
+            else:
+                self.memory_bank.add_recent(bundle.visual_mean, bundle.fused_feat, bundle.temporal_token,
+                                            bundle.visual_plain, bundle.raw_feat)
+            print(f"[{frame_idx}] Last-moment Memory Bank update before LOST. Bank: {self.memory_bank.size_info()}")
+
     def _transition_to_lost(self, frame_idx):
         print(f"[{frame_idx}] Target LOST! -> T1_LOST")
         self.state = self.T1_LOST
@@ -374,9 +404,12 @@ class SeqReIDPipeline:
         self.hard_lock_buffer.clear()
         self._soft_lock_announced = False
         self._soft_lock_passed = False
+        self._size_absent_streak = 0
         
     def process_frame(self, frame, bbox, is_absent, frame_idx, transform, video_time=None):
-        valid_bbox = bbox[2] > 0 and bbox[3] > 0
+        frame_h, frame_w = frame.shape[:2]
+        has_box = bbox is not None and len(bbox) >= 4 and bbox[2] > 0 and bbox[3] > 0
+        valid_bbox = has_box and is_bbox_valid(bbox, frame_w, frame_h, self.pp_cfg)
                 # (22/9) ĐỒNG HỒ: mặc định dùng **THỜI GIAN CỦA VIDEO** (`frame_idx / fps`),
         # KHÔNG dùng `time.time()`. `update_interval_sec` nghĩa là "bao lâu (theo video) thì
         # cập nhật Memory Bank một lần" — đó là đại lượng CỦA VIDEO, không phải của máy.
@@ -389,42 +422,36 @@ class SeqReIDPipeline:
             current_time = time.time()
         
         if self.state in [self.T0_INIT, self.T3_VERIFIED]:
-            if is_absent or not valid_bbox:
-                if len(self.sliding_window.features) > 0:
-                    # (15/9) BỎ pad bằng cách NHÂN BẢN frame cuối (bước thời gian = 0).
-                    # Cửa sổ đã thu với bước = frame_stride; nếu chưa đủ `num_frames` thì
-                    # tính trên ĐÚNG số frame đã có MỌI bước chuyển tiếp vẫn = frame_stride.
-                    # (temporal_encoder dùng pos_embed[:, :N, :] và conv1d cắt về L nên N nhỏ OK)
-                        
-                    if self.device.type == 'cuda': torch.cuda.synchronize()
-                    t0 = time.time()
-                    bundle = compute_fused_vector(self.model, self.sliding_window)
-                    if self.device.type == 'cuda': torch.cuda.synchronize()
-                    self.metrics_mamba_times.append((time.time() - t0) * 1000)
-                    if len(self.memory_bank.anchor_bank) < self.memory_bank.max_anchor:
-                        self.memory_bank.add_anchor(bundle.visual_mean, bundle.fused_feat, bundle.temporal_token,
-                                                    bundle.visual_plain, bundle.raw_feat)
-                    else:
-                        self.memory_bank.add_recent(bundle.visual_mean, bundle.fused_feat, bundle.temporal_token,
-                                                    bundle.visual_plain, bundle.raw_feat)
-                    print(f"[{frame_idx}] Last-moment Memory Bank update before LOST. Bank: {self.memory_bank.size_info()}")
+            if is_absent or not has_box:
+                self._flush_memory_bank_before_lost(frame_idx)
                 self._transition_to_lost(frame_idx)
                 return
-                
-            crop = crop_and_pad(frame, bbox, self.bbox_padding)
-            if crop is not None and self.sliding_window.should_extract():
-                sharpness = compute_sharpness(crop)
-                if self.device.type == 'cuda': torch.cuda.synchronize()
-                t0 = time.time()
-                tensor_frame = transform(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)).unsqueeze(0).to(self.device)
-                if self.device.type == 'cuda': torch.cuda.synchronize()
-                t1 = time.time()
-                feat_2560 = extract_cnn_feature(self.model, tensor_frame)
-                if self.device.type == 'cuda': torch.cuda.synchronize()
-                t2 = time.time()
-                self.metrics_prep_times.append((t1 - t0) * 1000)
-                self.metrics_cnn_times.append((t2 - t1) * 1000)
-                self.sliding_window.add(feat_2560, sharpness)
+            elif not valid_bbox:
+                self._size_absent_streak += 1
+                if self._size_absent_streak < self.min_disappear_frames:
+                    return
+                print(f"[{frame_idx}] Size filter streak ({self._size_absent_streak} >= {self.min_disappear_frames}) -> LOST")
+                self._flush_memory_bank_before_lost(frame_idx)
+                self._transition_to_lost(frame_idx)
+                return
+
+            self._size_absent_streak = 0
+            if self.sliding_window.should_extract():
+                crop_224, raw_crop = crop_and_resize_uav(frame, bbox, self.pp_cfg, return_raw=True)
+                if crop_224 is not None:
+                    # Compute Laplacian variance on pure unpadded frame pixels before letterbox padding.
+                    sharpness = compute_sharpness(raw_crop)
+                    if self.device.type == 'cuda': torch.cuda.synchronize()
+                    t0 = time.time()
+                    tensor_frame = transform(cv2.cvtColor(crop_224, cv2.COLOR_BGR2RGB)).unsqueeze(0).to(self.device)
+                    if self.device.type == 'cuda': torch.cuda.synchronize()
+                    t1 = time.time()
+                    feat_2560 = extract_cnn_feature(self.model, tensor_frame)
+                    if self.device.type == 'cuda': torch.cuda.synchronize()
+                    t2 = time.time()
+                    self.metrics_prep_times.append((t1 - t0) * 1000)
+                    self.metrics_cnn_times.append((t2 - t1) * 1000)
+                    self.sliding_window.add(feat_2560, sharpness)
                 
             time_elapsed = current_time - self.last_update_time
             if self.sliding_window.is_ready() and time_elapsed >= self.update_interval_sec:
@@ -485,13 +512,14 @@ class SeqReIDPipeline:
                 return
 
             self._absent_streak = 0
-                
-            crop = crop_and_pad(frame, bbox, self.bbox_padding)
-            if crop is not None:
-                sharpness = compute_sharpness(crop)
+
+            crop_224, raw_crop = crop_and_resize_uav(frame, bbox, self.pp_cfg, return_raw=True)
+            if crop_224 is not None:
+                # Compute Laplacian variance on pure unpadded frame pixels before letterbox padding.
+                sharpness = compute_sharpness(raw_crop)
                 if self.device.type == 'cuda': torch.cuda.synchronize()
                 t0 = time.time()
-                tensor_frame = transform(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)).unsqueeze(0).to(self.device)
+                tensor_frame = transform(cv2.cvtColor(crop_224, cv2.COLOR_BGR2RGB)).unsqueeze(0).to(self.device)
                 if self.device.type == 'cuda': torch.cuda.synchronize()
                 t1 = time.time()
                 feat_2560 = extract_cnn_feature(self.model, tensor_frame)
@@ -754,7 +782,8 @@ def run_sequence(seq_dir, model, device, transform, cfg, inf_cfg, out_base=None)
     fourcc = cv2.VideoWriter_fourcc(*'mp4v')
     out_vid = cv2.VideoWriter(final_output_path, fourcc, fps_video, (width, height))
     
-    pipeline = SeqReIDPipeline(model, device, inf_cfg)
+    pp_cfg = resolve_preprocess_cfg(cfg, section='infer', verbose=False)
+    pipeline = SeqReIDPipeline(model, device, inf_cfg, pp_cfg=pp_cfg)
     
     frame_idx = 0
     print(f"Starting OOP Sequence Inference Stream for {seq_name}...")
@@ -871,6 +900,7 @@ def main():
     # Trước đây chỉ đồng bộ `frame_stride`; `num_frames` đọc từ `infer` nên có thể
     # lệch N so với lúc train mà KHÔNG báo gì (md/29thg9.md §2.5).
     inf_cfg = resolve_pipeline(cfg, 'infer', script='infer.py')
+    pp_cfg = resolve_preprocess_cfg(cfg, section='infer', verbose=True)
 
     seq_dir_arg = args.seq_dir or inf_cfg.get('seq_dir')
     if not seq_dir_arg:
@@ -913,13 +943,7 @@ def main():
     model.to(device)
     model.eval()
     
-    transform = transforms.Compose([
-        transforms.ToPILImage(),
-        transforms.Resize((256, 256)),
-        transforms.CenterCrop((224, 224)),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-    ])
+    transform = build_eval_transform(pp_cfg, from_numpy=True)
 
     if seq_dir_arg.lower() == "all":
         base_test_dir = "./data/UAV-Anti-UAV/Test"

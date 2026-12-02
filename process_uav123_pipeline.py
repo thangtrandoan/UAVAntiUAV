@@ -1,34 +1,32 @@
 import os
 import json
+import shutil
 import argparse
+from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import cv2
 from tqdm import tqdm
 import yaml
 
-def crop_and_resize(frame, bbox, padding, crop_size):
-    h, w = frame.shape[:2]
-    x, y, bw, bh = bbox
-    
-    pad_w = bw * padding
-    pad_h = bh * padding
-    
-    x1 = int(max(0, x - pad_w))
-    y1 = int(max(0, y - pad_h))
-    x2 = int(min(w, x + bw + pad_w))
-    y2 = int(min(h, y + bh + pad_h))
-    
-    if x2 <= x1 or y2 <= y1:
-        return None
-        
-    crop = frame[y1:y2, x1:x2]
-    try:
-        resized = cv2.resize(crop, (crop_size, crop_size))
-        return resized
-    except Exception as e:
-        return None
+from preprocess_crop import (
+    DEFAULT_PREPROCESS_CFG,
+    get_preprocess_cfg,
+    build_effective_absent,
+    extract_clean_events,
+    crop_and_resize_uav,
+)
 
-def process_sequence(anno_name, uav123_data_dir, output_base, split, start_frame=1, num_before_frames=16, num_after_frames=16, frame_stride=1, bbox_padding=0.2, crop_size=256):
+def process_sequence(
+    anno_name,
+    uav123_data_dir,
+    output_base,
+    split,
+    start_frame=1,
+    num_before_frames=16,
+    num_after_frames=16,
+    frame_stride=1,
+    pp_cfg=None,
+):
     anno_dir = os.path.join(uav123_data_dir, "anno", "UAV123")
     seq_dir_base = os.path.join(uav123_data_dir, "data_seq", "UAV123")
     
@@ -50,6 +48,15 @@ def process_sequence(anno_name, uav123_data_dir, output_base, split, start_frame
     
     if total_frames == 0:
         return {"status": "error", "message": f"No images found in {img_folder}"}
+
+    # Probe image dimensions from first readable frame
+    probe_idx = max(0, min(total_frames - 1, start_frame - 1))
+    probe_img = cv2.imread(os.path.join(img_folder, all_imgs[probe_idx]))
+    if probe_img is None:
+        probe_img = cv2.imread(os.path.join(img_folder, all_imgs[0]))
+    if probe_img is None:
+        return {"status": "error", "message": f"Could not read sample frame in {img_folder}"}
+    frame_h, frame_w = probe_img.shape[:2]
         
     try:
         bboxes = []
@@ -72,49 +79,54 @@ def process_sequence(anno_name, uav123_data_dir, output_base, split, start_frame
     except Exception as e:
         return {"status": "error", "message": f"Error reading annotations for {anno_name}: {e}"}
 
-    events = []
-    in_disappearance = False
-    disappear_start = -1
-    
-    for i in range(len(absent)):
-        if absent[i] == 1 and not in_disappearance:
-            in_disappearance = True
-            disappear_start = i
-        elif absent[i] == 0 and in_disappearance:
-            in_disappearance = False
-            disappear_end = i
-            events.append((disappear_start, disappear_end))
-            
+    pp_cfg = pp_cfg or get_preprocess_cfg()
+    min_valid = max(1, int(pp_cfg.get("min_valid_frames", 4)))
+
+    max_ann = max(0, total_frames - (start_frame - 1))
+    n_seq = min(len(bboxes), len(absent), max_ann)
+    bboxes_seq = bboxes[:n_seq]
+    absent_seq = absent[:n_seq]
+
+    eff_absent, filter_stats = build_effective_absent(
+        bboxes_seq, absent_seq, frame_w, frame_h, pp_cfg
+    )
+    events = extract_clean_events(
+        eff_absent,
+        absent_seq,
+        frame_stride,
+        num_before_frames,
+        num_after_frames,
+        pp_cfg,
+    )
+
     if not events:
-        return {"status": "skipped", "message": f"No disappearance in {anno_name}", "seq_name": anno_name}
-        
+        return {
+            "status": "skipped",
+            "message": f"No valid disappearance in {anno_name}",
+            "seq_name": anno_name,
+            "filter_stats": filter_stats,
+        }
+
     pairs = []
-    
-    for event_idx, (start_idx, end_idx) in enumerate(events):
-        t1 = start_idx - 1
-        before_sampled = [t1 - i * frame_stride for i in range(num_before_frames)]
-        before_sampled = [f for f in before_sampled if f >= 0]
-        before_sampled.sort()
-        
-        t2 = end_idx
-        after_sampled = [t2 + i * frame_stride for i in range(num_after_frames)]
-        after_sampled = [f for f in after_sampled if f < min(total_frames, len(bboxes))]
-        after_sampled.sort()
-        
-        needed_frames = sorted(list(set(before_sampled + after_sampled)))
-        
+
+    for event_idx, ev in enumerate(events):
+        before_sampled = ev["before_indices"]
+        after_sampled = ev["after_indices"]
+        before_set = set(before_sampled)
+        needed_frames = sorted(before_sampled + after_sampled)
+
         if not needed_frames:
             continue
-            
+
         event_out_dir = os.path.join(output_base, split, f"{anno_name}_event_{event_idx}")
         before_dir = os.path.join(event_out_dir, "before")
         after_dir = os.path.join(event_out_dir, "after")
         os.makedirs(before_dir, exist_ok=True)
         os.makedirs(after_dir, exist_ok=True)
-        
+
         before_frames_files = []
         after_frames_files = []
-        
+
         for frame_idx in needed_frames:
             img_idx = start_frame - 1 + frame_idx
             if img_idx < 0 or img_idx >= total_frames:
@@ -123,17 +135,14 @@ def process_sequence(anno_name, uav123_data_dir, output_base, split, start_frame
             frame = cv2.imread(img_path)
             if frame is None:
                 continue
-                
-            bbox = bboxes[frame_idx]
-            if len(bbox) < 4 or bbox[2] <= 0 or bbox[3] <= 0:
-                continue
-                
-            crop = crop_and_resize(frame, bbox, bbox_padding, crop_size)
+
+            bbox = bboxes_seq[frame_idx]
+            crop = crop_and_resize_uav(frame, bbox, pp_cfg)
             if crop is None:
                 continue
-                
+
             frame_name = f"frame_{frame_idx:04d}.jpg"
-            if frame_idx < start_idx:
+            if frame_idx in before_set:
                 out_path = os.path.join(before_dir, frame_name)
                 cv2.imwrite(out_path, crop)
                 before_frames_files.append(frame_name)
@@ -141,25 +150,29 @@ def process_sequence(anno_name, uav123_data_dir, output_base, split, start_frame
                 out_path = os.path.join(after_dir, frame_name)
                 cv2.imwrite(out_path, crop)
                 after_frames_files.append(frame_name)
-                
-        if before_frames_files and after_frames_files:
+
+        if len(before_frames_files) >= min_valid and len(after_frames_files) >= min_valid:
             pairs.append({
                 "sequence_id": anno_name,
                 "event_index": event_idx,
-                "identity_id": None, 
+                "identity_id": None,
                 "gallery_frames": before_frames_files,
                 "query_frames": after_frames_files,
                 "gallery_dir": f"{anno_name}_event_{event_idx}/before",
                 "query_dir": f"{anno_name}_event_{event_idx}/after",
-                "disappearance_duration_frames": end_idx - start_idx,
+                "disappearance_duration_frames": ev["duration"],
+                "event_source": ev["event_source"],
                 "language_description": "",
                 "attributes": attributes
             })
-            
+        else:
+            shutil.rmtree(event_out_dir, ignore_errors=True)
+
     return {
         "status": "success",
         "seq_name": anno_name,
-        "pairs": pairs
+        "pairs": pairs,
+        "filter_stats": filter_stats,
     }
 
 def main():
@@ -173,23 +186,36 @@ def main():
     parser.add_argument("--num-after-frames", type=int, default=16)
     parser.add_argument("--frame-stride", type=int, default=1)
     parser.add_argument("--bbox-padding", type=float, default=0.2)
-    parser.add_argument("--crop-size", type=int, default=256)
+    parser.add_argument("--crop-size", type=int, default=DEFAULT_PREPROCESS_CFG["crop_size"])
+    parser.add_argument("--num-workers", type=int, default=8)
     
     args = parser.parse_args()
-    
+
+    pp_cfg = get_preprocess_cfg({"crop_size": args.crop_size, "bbox_padding": args.bbox_padding})
     if args.config and os.path.exists(args.config):
         with open(args.config, "r") as f:
             cfg = yaml.safe_load(f)
         if "data_pipeline" in cfg:
             dp = cfg["data_pipeline"]
+            args.uav123_data_dir = dp.get("uav123_dir", args.uav123_data_dir)
+            args.processed_dir = dp.get("output_dir", args.processed_dir)
             args.num_before_frames = dp.get("num_before_frames", args.num_before_frames)
             args.num_after_frames = dp.get("num_after_frames", args.num_after_frames)
             args.frame_stride = dp.get("frame_stride", args.frame_stride)
-            args.bbox_padding = dp.get("bbox_padding", args.bbox_padding)
-            args.crop_size = dp.get("crop_size", args.crop_size)
-    
+            args.num_workers = dp.get("num_workers", args.num_workers)
+            pp_cfg = get_preprocess_cfg(dp)
+
+    print(
+        f"[process_uav123_pipeline] stride={args.frame_stride} | before={args.num_before_frames} "
+        f"| after={args.num_after_frames} | crop_size={pp_cfg['crop_size']} "
+        f"| resize_mode={pp_cfg['resize_mode']} | area_ratio=[{pp_cfg['min_area_ratio']}, {pp_cfg['max_area_ratio']}] "
+        f"| min_px2={pp_cfg['min_bbox_area_px']}"
+    )
+
     uav123_data_dir = args.uav123_data_dir
     processed_dir = args.processed_dir
+    os.makedirs(os.path.join(processed_dir, "train"), exist_ok=True)
+    os.makedirs(os.path.join(processed_dir, "test"), exist_ok=True)
     
     query_train_json = os.path.join(processed_dir, "query_train.json")
     gallery_train_json = os.path.join(processed_dir, "gallery_train.json")
@@ -259,20 +285,36 @@ def main():
         hash_val = int(hashlib.md5(base_name.encode()).hexdigest(), 16)
         out_split = "test" if hash_val % 5 == 0 else "train"
         
-        tasks.append((anno_name, uav123_data_dir, processed_dir, out_split, start_frame, args.num_before_frames, args.num_after_frames, args.frame_stride, args.bbox_padding, args.crop_size))
+        tasks.append((
+            anno_name,
+            uav123_data_dir,
+            processed_dir,
+            out_split,
+            start_frame,
+            args.num_before_frames,
+            args.num_after_frames,
+            args.frame_stride,
+            pp_cfg,
+        ))
             
     new_train_pairs = []
     new_test_pairs = []
+    agg_filter = defaultdict(int)
+    agg_sources = defaultdict(int)
     
     print(f"Start processing {len(tasks)} sequences...")
     
     # We map futures to their out_split so we know where to append results
-    with ProcessPoolExecutor(max_workers=8) as executor:
+    with ProcessPoolExecutor(max_workers=args.num_workers) as executor:
         future_to_split = {executor.submit(process_sequence, *task): task[3] for task in tasks}
         for future in tqdm(as_completed(future_to_split), total=len(tasks), desc="Processing UAV123"):
             out_split = future_to_split[future]
             res = future.result()
+            for fk, fv in (res.get("filter_stats") or {}).items():
+                agg_filter[fk] += fv
             if res["status"] == "success" and res["pairs"]:
+                for p in res["pairs"]:
+                    agg_sources[p.get("event_source", "gt_absent")] += 1
                 if out_split == "train":
                     new_train_pairs.extend(res["pairs"])
                 else:
@@ -300,6 +342,7 @@ def main():
             "frames": p["query_frames"],
             "frame_dir": p["query_dir"],
             "disappearance_duration_frames": p["disappearance_duration_frames"],
+            "event_source": p.get("event_source", "gt_absent"),
             "language_description": p["language_description"],
             "attributes": p["attributes"]
         })
@@ -320,6 +363,7 @@ def main():
             "frames": p["query_frames"],
             "frame_dir": p["query_dir"],
             "disappearance_duration_frames": p["disappearance_duration_frames"],
+            "event_source": p.get("event_source", "gt_absent"),
             "language_description": p["language_description"],
             "attributes": p["attributes"]
         })
@@ -335,6 +379,7 @@ def main():
         json.dump(existing_gallery_test, f, indent=4)
         
     print(f"DONE! Added {len(new_train_pairs)} pairs to UAV123 train and {len(new_test_pairs)} pairs to UAV123 test.")
+    print(f"UAV123 Event Sources: {dict(agg_sources)} | Frame Filter: {dict(agg_filter)}")
 
 if __name__ == "__main__":
     main()

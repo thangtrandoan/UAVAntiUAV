@@ -22,6 +22,11 @@ from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
 from PIL import Image, ImageDraw
 import numpy as np
+from preprocess_crop import (
+    get_preprocess_cfg,
+    build_eval_transform,
+    IMNET_MEAN_RGB,
+)
 
 # model import moved to main()
 class Logger(object):
@@ -42,7 +47,7 @@ class Logger(object):
         return getattr(self.terminal, 'isatty', lambda: False)()
 
 class EvalDataset(Dataset):
-    def __init__(self, data_dir, query_json, gallery_json, transform=None, num_frames=16):
+    def __init__(self, data_dir, query_json, gallery_json, transform=None, num_frames=16, crop_size=224):
         self.data_dir = data_dir
         with open(query_json, 'r') as f:
             queries = json.load(f)
@@ -51,6 +56,7 @@ class EvalDataset(Dataset):
             
         self.transform = transform
         self.num_frames = num_frames
+        self.crop_size = int(crop_size)
         
         g_dict = {(g['sequence_id'], g['event_index']): g for g in galleries}
         self.valid_pairs = []
@@ -86,7 +92,7 @@ class EvalDataset(Dataset):
             frames = frames[-self.num_frames:] if take_last else frames[:self.num_frames]
         elif len(frames) < self.num_frames:
             if len(frames) == 0:
-                return torch.zeros((self.num_frames, 3, 224, 224))
+                return torch.zeros((self.num_frames, 3, self.crop_size, self.crop_size))
             while len(frames) < self.num_frames:
                 frames.append(frames[-1])
                 
@@ -96,7 +102,7 @@ class EvalDataset(Dataset):
             try:
                 img = Image.open(path).convert('RGB')
             except:
-                img = Image.new('RGB', (256, 256), (0,0,0))
+                img = Image.new('RGB', (self.crop_size, self.crop_size), IMNET_MEAN_RGB)
             if self.transform:
                 img = self.transform(img)
             clip.append(img)
@@ -279,13 +285,14 @@ def main():
     
     print(f"=== Bắt đầu đánh giá lúc {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
     print(f"Tham số chạy:\n{json.dumps(vars(args), indent=4)}")
-    
-    transform_test = transforms.Compose([
-        transforms.Resize((256, 256)),
-        transforms.CenterCrop((224, 224)),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-    ])
+
+    pp_cfg = get_preprocess_cfg(cfg.get('data_pipeline'))
+    print(
+        f"[eval] preprocess: crop_size={pp_cfg['crop_size']} | resize_mode={pp_cfg['resize_mode']} "
+        f"| area_ratio=[{pp_cfg['min_area_ratio']}, {pp_cfg['max_area_ratio']}] | min_px2={pp_cfg['min_bbox_area_px']}"
+    )
+
+    transform_test = build_eval_transform(pp_cfg, from_numpy=False)
     
     test_dir = os.path.join(args.data_dir, "test")
     if not os.path.exists(test_dir):
@@ -295,7 +302,7 @@ def main():
             "Chạy data_pipeline trước để tạo test set + query_test.json/gallery_test.json."
         )
         
-    dataset = EvalDataset(test_dir, args.query_json, args.gallery_json, transform=transform_test, num_frames=args.num_frames)
+    dataset = EvalDataset(test_dir, args.query_json, args.gallery_json, transform=transform_test, num_frames=args.num_frames, crop_size=pp_cfg['crop_size'])
     dataloader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
     
     # --- Setup GASNet Path ---

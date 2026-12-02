@@ -29,6 +29,12 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from torch.utils.data.sampler import Sampler
 from torchvision import transforms
+from preprocess_crop import (
+    get_preprocess_cfg,
+    build_train_transform,
+    build_eval_transform,
+    IMNET_MEAN_RGB,
+)
 # (Removed deprecated torch.cuda.amp import)
 
 # model import moved to main() to allow config parsing first
@@ -173,7 +179,7 @@ class TemporalConsistencyLoss(nn.Module):
 
 class UAVReIDDataset(Dataset):
     def __init__(self, data_dir, query_json, gallery_json, transform=None, num_frames=16,
-                 n_values=None):
+                 n_values=None, crop_size=224):
         self.data_dir = data_dir
         with open(query_json, 'r') as f:
             queries = json.load(f)
@@ -182,6 +188,7 @@ class UAVReIDDataset(Dataset):
             
         self.transform = transform
         self.num_frames = num_frames
+        self.crop_size = int(crop_size)
         # (22/9) N RANDOM THEO BATCH (md/22thg9.md §16). `num_frames` giữ vai trò
         # "N mặc định / N dùng cho validation". `n_values` là danh sách N sẽ random.
         # CHỈ SỐ ĐƯỢC MÃ HOÁ N:  idx = k * L + g   (k = chỉ số sample, g = chỉ số N, L = len(n_values))
@@ -231,7 +238,7 @@ class UAVReIDDataset(Dataset):
             frames = frames[-n:] if take_last else frames[:n]
         elif len(frames) < n:
             if len(frames) == 0:
-                return torch.zeros((n, 3, 224, 224))
+                return torch.zeros((n, 3, self.crop_size, self.crop_size))
             while len(frames) < n:
                 frames.append(frames[-1])
                 
@@ -241,7 +248,7 @@ class UAVReIDDataset(Dataset):
             try:
                 img = Image.open(path).convert('RGB')
             except:
-                img = Image.new('RGB', (256, 256), (0,0,0))
+                img = Image.new('RGB', (self.crop_size, self.crop_size), IMNET_MEAN_RGB)
             if self.transform:
                 img = self.transform(img)
             clip.append(img)
@@ -473,25 +480,28 @@ def main():
     
     print(f"=== Bắt đầu huấn luyện lúc {time.strftime('%Y-%m-%d %H:%M:%S')} ===")
     print(f"Tham số chạy: {json.dumps(vars(args), indent=4)}")
-    
-    
-    transform_train = transforms.Compose([
-        transforms.Resize((256, 256)),
-        transforms.RandomRotation(degrees=15),
-        transforms.RandomCrop((224, 224)),
-        transforms.RandomHorizontalFlip(),
-        transforms.RandomApply([transforms.GaussianBlur(kernel_size=5, sigma=(0.1, 2.0))], p=0.3),
-        transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-        transforms.RandomErasing(p=0.5, scale=(0.02, 0.33), ratio=(0.3, 3.3))
-    ])
+
+    pp_cfg = get_preprocess_cfg(cfg.get('data_pipeline'))
+    print(
+        f"[train] preprocess: crop_size={pp_cfg['crop_size']} | resize_mode={pp_cfg['resize_mode']} "
+        f"| area_ratio=[{pp_cfg['min_area_ratio']}, {pp_cfg['max_area_ratio']}] | min_px2={pp_cfg['min_bbox_area_px']}"
+    )
+
+    transform_train = build_train_transform(pp_cfg)
 
     # (22/9) N random theo batch (md/22thg9.md §16). Bỏ key / 1 phần tử = hành vi cũ.
     n_values = tc.get('n_frames_choices') or [args.num_frames]
     if len(n_values) > 1:
         print(f" 🔀 N RANDOM theo batch: {n_values} (cùng N cho query+gallery trong 1 batch)")
-    dataset = UAVReIDDataset(train_dir, args.query_json, args.gallery_json, transform=transform_train, num_frames=args.num_frames, n_values=n_values)
+    dataset = UAVReIDDataset(
+        train_dir,
+        args.query_json,
+        args.gallery_json,
+        transform=transform_train,
+        num_frames=args.num_frames,
+        n_values=n_values,
+        crop_size=pp_cfg['crop_size'],
+    )
     num_identities = dataset.num_identities
     
     batch_size = args.batch_size
@@ -508,12 +518,7 @@ def main():
     # --- Setup Validation ---
     try:
         from evaluate_reid import EvalDataset, eval_map_cmc
-        transform_test = transforms.Compose([
-            transforms.Resize((256, 256)),
-            transforms.CenterCrop((224, 224)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-        ])
+        transform_test = build_eval_transform(pp_cfg, from_numpy=False)
         test_dir = os.path.join(args.data_dir, "test")
         if not os.path.exists(test_dir):
             raise FileNotFoundError(
@@ -527,7 +532,8 @@ def main():
         val_loaders = {}
         for _n in args.val_n_list:
             _ds = EvalDataset(test_dir, val_query_json, val_gallery_json,
-                              transform=transform_test, num_frames=_n)
+                              transform=transform_test, num_frames=_n,
+                              crop_size=pp_cfg['crop_size'])
             val_loaders[_n] = DataLoader(
                 _ds,
                 batch_size=args.batch_size,
