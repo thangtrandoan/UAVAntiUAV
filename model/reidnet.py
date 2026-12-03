@@ -215,7 +215,14 @@ class UAVReIDNet(nn.Module):
         for param in self.backbone.parameters():
             param.requires_grad = True
             
-    def extract_features(self, clips):
+    def set_temporal_attention_capture(self, enabled: bool) -> None:
+        ap = getattr(self.temporal_encoder, 'attn_pool', None) if self.temporal_encoder is not None else None
+        if ap is not None:
+            ap.capture_weights = bool(enabled)
+            if not enabled:
+                ap.last_weights = None
+
+    def extract_features(self, clips, valid_mask=None):
         # clips: [B, N, C, H, W]
         B, N, C, H, W = clips.shape
         
@@ -242,33 +249,40 @@ class UAVReIDNet(nn.Module):
             feats = torch.cat([global_feat, fs_feat], dim=-1)
             
         feats = feats.view(B, N, -1) # [B, N, 2560]
-        
-        # Visual Feature: Sử dụng trung bình pooling theo thời gian để đại diện ngoại hình chung của drone
-        visual_feat = feats.mean(dim=1) # [B, 2560]
-        
-        # Temporal Token: Qua Mamba Block
-        temporal_token, temporal_seq = self.temporal_encoder(feats) # temporal_token [B, 256], temporal_seq [B, N, d_model]
+
+        if valid_mask is not None:
+            m = (valid_mask.to(device=feats.device, dtype=torch.float32) > 0.5).to(dtype=torch.float32)
+            has_valid = (m.sum(dim=1, keepdim=True) > 0.5).to(dtype=torch.float32)
+            m = has_valid * m + (1.0 - has_valid)
+            m_f = m.to(dtype=feats.dtype).unsqueeze(-1)
+            visual_feat = (feats * m_f).sum(dim=1) / m_f.sum(dim=1).clamp(min=1.0)
+            temporal_token, temporal_seq = self.temporal_encoder(feats, mask=m)
+        else:
+            # Visual Feature: Sử dụng trung bình pooling theo thời gian để đại diện ngoại hình chung của drone
+            visual_feat = feats.mean(dim=1) # [B, 2560]
+            # Temporal Token: Qua Mamba Block
+            temporal_token, temporal_seq = self.temporal_encoder(feats) # temporal_token [B, 256], temporal_seq [B, N, d_model]
         
         return visual_feat, temporal_token, temporal_seq
         
-    def forward(self, before_clips, after_clips=None, backbone_only=False):
+    def forward(self, before_clips, after_clips=None, backbone_only=False, before_mask=None, after_mask=None):
         """
         Flow Forward của UAVReIDNet
         """
         # Inference mode (Matching/Tracking)
         if not self.training:
-            v_feat, t_token, _ = self.extract_features(before_clips)
+            v_feat, t_token, _ = self.extract_features(before_clips, valid_mask=before_mask)
             if backbone_only:
                 return v_feat
             return self.head(v_feat, t_token) # Return bn_feat [B, 2816]
             
         # Training mode
-        v_feat_before, t_token_before, t_seq_before = self.extract_features(before_clips)
+        v_feat_before, t_token_before, t_seq_before = self.extract_features(before_clips, valid_mask=before_mask)
         feat_b, bn_feat_b, logits_b = self.head(v_feat_before, t_token_before)
         
         # Nếu có provide both clips cho việc train pair (Siamese training)
         if after_clips is not None:
-            v_feat_after, t_token_after, t_seq_after = self.extract_features(after_clips)
+            v_feat_after, t_token_after, t_seq_after = self.extract_features(after_clips, valid_mask=after_mask)
             feat_a, bn_feat_a, logits_a = self.head(v_feat_after, t_token_after)
             
             # Trả về features, bn_feats, logits phục vụ tính toán Loss (ID Loss + Triplet Loss)

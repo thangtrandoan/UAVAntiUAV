@@ -333,6 +333,7 @@ class UAVClipPairDataset(Dataset):
         single_frame: bool = False,
         order_mode: str = "normal",
         shuffle_seed: int = 42,
+        return_mask: bool = False,
     ):
         self.split_img_dir = resolve_path(split_img_dir)
         self.pairs = list(pairs)
@@ -341,29 +342,42 @@ class UAVClipPairDataset(Dataset):
         self.single_frame = bool(single_frame)
         self.order_mode = str(order_mode)
         self.shuffle_seed = int(shuffle_seed)
+        self.return_mask = bool(return_mask)
 
     def __len__(self) -> int:
         return len(self.pairs)
 
-    def _select_frames(self, frames: List[str], take_last: bool, item_idx: int, role_offset: int) -> List[str]:
+    def _select_frames_with_mask(self, frames: List[str], take_last: bool, item_idx: int, role_offset: int) -> Tuple[List[str], List[float]]:
         frames = list(frames)
         if not frames:
-            return []
+            n = 1 if self.single_frame else self.num_frames
+            return [], [1.0] * n
         if self.single_frame:
-            return [frames[-1]] if take_last else [frames[0]]
+            return ([frames[-1]] if take_last else [frames[0]]), [1.0]
         if len(frames) > self.num_frames:
             frames = frames[-self.num_frames :] if take_last else frames[: self.num_frames]
+            flags = [1.0] * self.num_frames
         elif len(frames) < self.num_frames:
+            flags = [1.0] * len(frames)
             while len(frames) < self.num_frames:
                 frames.append(frames[-1])
+                flags.append(0.0)
+        else:
+            flags = [1.0] * len(frames)
         if self.order_mode == "reverse":
             frames = frames[::-1]
+            flags = flags[::-1]
         elif self.order_mode == "shuffle":
             rng = random.Random(self.shuffle_seed + item_idx * 2 + role_offset)
             idxs = list(range(len(frames)))
             rng.shuffle(idxs)
             frames = [frames[i] for i in idxs]
-        return frames
+            flags = [flags[i] for i in idxs]
+        return frames, flags
+
+    def _select_frames(self, frames: List[str], take_last: bool, item_idx: int, role_offset: int) -> List[str]:
+        sel, _ = self._select_frames_with_mask(frames, take_last, item_idx, role_offset)
+        return sel
 
     def _load_clip_tensor(self, rel_dir: str, frame_names: List[str]) -> torch.Tensor:
         if not frame_names:
@@ -380,10 +394,14 @@ class UAVClipPairDataset(Dataset):
 
     def __getitem__(self, idx: int):
         p = self.pairs[idx]
-        b_names = self._select_frames(p["gallery_frames"], take_last=True, item_idx=idx, role_offset=0)
-        a_names = self._select_frames(p["query_frames"], take_last=False, item_idx=idx, role_offset=1)
+        b_names, b_flags = self._select_frames_with_mask(p["gallery_frames"], take_last=True, item_idx=idx, role_offset=0)
+        a_names, a_flags = self._select_frames_with_mask(p["query_frames"], take_last=False, item_idx=idx, role_offset=1)
         b_clip = self._load_clip_tensor(p["gallery_dir"], b_names)
         a_clip = self._load_clip_tensor(p["query_dir"], a_names)
+        if self.return_mask:
+            b_mask = torch.tensor(b_flags, dtype=torch.float32)
+            a_mask = torch.tensor(a_flags, dtype=torch.float32)
+            return b_clip, a_clip, int(p["identity_id"]), p["sequence_id"], int(p["event_index"]), b_mask, a_mask
         return b_clip, a_clip, int(p["identity_id"]), p["sequence_id"], int(p["event_index"])
 
 
@@ -421,7 +439,10 @@ def extract_stage2_embeddings(
     seq_ids: List[str] = []
     event_idxs: List[int] = []
 
-    for b_clip, a_clip, batch_pids, batch_seqs, batch_evs in loader:
+    for batch in loader:
+        b_clip, a_clip, batch_pids, batch_seqs, batch_evs = batch[:5]
+        b_mask = batch[5].to(device, non_blocking=True) if len(batch) >= 7 else None
+        a_mask = batch[6].to(device, non_blocking=True) if len(batch) >= 7 else None
         b_clip = b_clip.to(device, non_blocking=True)
         a_clip = a_clip.to(device, non_blocking=True)
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
@@ -431,8 +452,8 @@ def extract_stage2_embeddings(
                 store["gasnet_1frame"]["gf"].append(gf.float().cpu())
                 store["gasnet_1frame"]["qf"].append(qf.float().cpu())
             else:
-                g_out = model.forward_all_spaces(b_clip)
-                q_out = model.forward_all_spaces(a_clip)
+                g_out = model.forward_all_spaces(b_clip, valid_mask=b_mask)
+                q_out = model.forward_all_spaces(a_clip, valid_mask=a_mask)
                 for sp in spaces:
                     store[sp]["gf"].append(g_out[sp].float().cpu())
                     store[sp]["qf"].append(q_out[sp].float().cpu())
@@ -679,17 +700,26 @@ def build_trt_engine_generic(
     builder_opt_level: int = 2,
     avg_timing: int = 2,
     fp16: bool = True,
+    extra_inputs: Optional[List[Tuple[str, str, str, str]]] = None,
 ) -> Path:
     if not Path(trtexec_bin).is_file():
         raise FileNotFoundError(f"[FAIL] trtexec not found: {trtexec_bin}")
     engine_path.parent.mkdir(parents=True, exist_ok=True)
+    min_specs = [f"{input_name}:{min_shape}"]
+    opt_specs = [f"{input_name}:{opt_shape}"]
+    max_specs = [f"{input_name}:{max_shape}"]
+    if extra_inputs:
+        for ex_name, ex_min, ex_opt, ex_max in extra_inputs:
+            min_specs.append(f"{ex_name}:{ex_min}")
+            opt_specs.append(f"{ex_name}:{ex_opt}")
+            max_specs.append(f"{ex_name}:{ex_max}")
     cmd = [
         trtexec_bin,
         f"--onnx={onnx_path}",
         f"--saveEngine={engine_path}",
-        f"--minShapes={input_name}:{min_shape}",
-        f"--optShapes={input_name}:{opt_shape}",
-        f"--maxShapes={input_name}:{max_shape}",
+        f"--minShapes={','.join(min_specs)}",
+        f"--optShapes={','.join(opt_specs)}",
+        f"--maxShapes={','.join(max_specs)}",
         f"--builderOptimizationLevel={int(builder_opt_level)}",
         f"--avgTiming={int(avg_timing)}",
         "--skipInference",
@@ -725,15 +755,18 @@ class TensorRT10Runner:
             raise RuntimeError(f"[FAIL] Cannot deserialize engine: {engine_path}")
         self.context = self.engine.create_execution_context()
 
-        self.input_name = None
+        self.input_names: List[str] = []
+        self.input_dtypes: Dict[str, torch.dtype] = {}
         self.output_name = None
         for idx in range(self.engine.num_io_tensors):
             name = self.engine.get_tensor_name(idx)
             if self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT:
-                self.input_name = name
+                self.input_names.append(name)
+                self.input_dtypes[name] = self._to_torch_dtype(self.engine.get_tensor_dtype(name))
             elif self.engine.get_tensor_mode(name) == trt.TensorIOMode.OUTPUT:
                 self.output_name = name
-        self.input_dtype = self._to_torch_dtype(self.engine.get_tensor_dtype(self.input_name))
+        self.input_name = self.input_names[0] if self.input_names else None
+        self.input_dtype = self.input_dtypes.get(self.input_name, torch.float32) if self.input_name else torch.float32
         self.output_dtype = self._to_torch_dtype(self.engine.get_tensor_dtype(self.output_name))
         self._out_cache: Dict[Tuple[int, ...], torch.Tensor] = {}
 
@@ -752,22 +785,32 @@ class TensorRT10Runner:
     def synchronize(self) -> None:
         self.stream.synchronize()
 
-    def infer(self, inp: torch.Tensor) -> torch.Tensor:
-        if inp.device != self.device:
-            inp = inp.to(self.device)
-        if inp.dtype != self.input_dtype:
-            inp = inp.to(self.input_dtype)
-        inp = inp.contiguous()
+    def infer(self, inp: torch.Tensor, *extra_inputs: torch.Tensor) -> torch.Tensor:
+        inputs = (inp,) + extra_inputs
+        if len(inputs) != len(self.input_names):
+            raise ValueError(
+                f"[FAIL] Expected {len(self.input_names)} inputs ({self.input_names}) for {self.engine_path.name}, got {len(inputs)}"
+            )
+        prepped: List[torch.Tensor] = []
+        for name, ten in zip(self.input_names, inputs):
+            if ten.device != self.device:
+                ten = ten.to(self.device)
+            expected_dt = self.input_dtypes[name]
+            if ten.dtype != expected_dt:
+                ten = ten.to(expected_dt)
+            prepped.append(ten.contiguous())
+
         cur = torch.cuda.current_stream(self.device)
         self.stream.wait_stream(cur)
         with torch.cuda.stream(self.stream):
-            self.context.set_input_shape(self.input_name, tuple(inp.shape))
+            for name, ten in zip(self.input_names, prepped):
+                self.context.set_input_shape(name, tuple(ten.shape))
+                self.context.set_tensor_address(name, int(ten.data_ptr()))
             out_shape = tuple(self.context.get_tensor_shape(self.output_name))
             out = self._out_cache.get(out_shape)
             if out is None:
                 out = torch.empty(out_shape, dtype=self.output_dtype, device=self.device)
                 self._out_cache[out_shape] = out
-            self.context.set_tensor_address(self.input_name, int(inp.data_ptr()))
             self.context.set_tensor_address(self.output_name, int(out.data_ptr()))
             if not self.context.execute_async_v3(int(self.stream.cuda_stream)):
                 raise RuntimeError(f"[FAIL] execute_async_v3 failed on {self.engine_path.name}")
@@ -871,7 +914,14 @@ def build_or_load_stage2_engines(
         tp_onnx = engines_dir / f"uav_temporal_L{L}.onnx"
         tp_engine = engines_dir / f"uav_temporal_L{L}_{prec_tag}.engine"
         tp_meta_p = Path(f"{tp_engine}.meta.json")
-        tp_sig = {"ckpt_sha256": ckpt_sha, "kind": "temporal", "seq_len": L, "fp16": bool(temporal_fp16), "max_bs": max_bs_tp}
+        tp_sig = {
+            "ckpt_sha256": ckpt_sha,
+            "kind": "temporal",
+            "seq_len": L,
+            "fp16": bool(temporal_fp16),
+            "max_bs": max_bs_tp,
+            "has_valid_mask": True,
+        }
         tp_reuse = False
         if not force_rebuild and tp_engine.is_file() and tp_onnx.is_file() and tp_meta_p.is_file():
             try:
@@ -883,16 +933,21 @@ def build_or_load_stage2_engines(
         if not tp_reuse:
             tp_wrap = Stage2TemporalWrapper(_get_model()).eval()
             dummy_seq = torch.randn(2, L, 960)
+            dummy_mask = torch.ones(2, L, dtype=torch.float32)
             torch.onnx.export(
                 tp_wrap,
-                dummy_seq,
+                (dummy_seq, dummy_mask),
                 str(tp_onnx),
                 export_params=True,
                 opset_version=opset,
                 do_constant_folding=True,
-                input_names=["seq_feats"],
+                input_names=["seq_feats", "valid_mask"],
                 output_names=["reid_embed"],
-                dynamic_axes={"seq_feats": {0: "batch_size"}, "reid_embed": {0: "batch_size"}},
+                dynamic_axes={
+                    "seq_feats": {0: "batch_size"},
+                    "valid_mask": {0: "batch_size"},
+                    "reid_embed": {0: "batch_size"},
+                },
             )
             onnx.checker.check_model(onnx.load(str(tp_onnx)))
             build_trt_engine_generic(
@@ -907,6 +962,7 @@ def build_or_load_stage2_engines(
                 builder_opt_level=opt_lvl,
                 avg_timing=avg_tim,
                 fp16=bool(temporal_fp16),
+                extra_inputs=[("valid_mask", f"{min_bs}x{L}", f"{opt_bs}x{L}", f"{max_bs_tp}x{L}")],
             )
             tp_meta_p.write_text(json.dumps(tp_sig, indent=2), encoding="utf-8")
         temp_onnxs[L] = tp_onnx

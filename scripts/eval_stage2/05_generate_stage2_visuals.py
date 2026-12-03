@@ -149,7 +149,7 @@ def generate_uav_retrieval_examples(
         L = int(cfg.get("eval", {}).get("primary_num_frames", 8))
         bs = int(cfg.get("eval", {}).get("batch_size", 16))
         nw = int(cfg.get("eval", {}).get("num_workers", 4))
-        lm = make_clip_loader(UAVClipPairDataset(test_img_dir, clean_pairs, tfm, num_frames=L), bs, nw)
+        lm = make_clip_loader(UAVClipPairDataset(test_img_dir, clean_pairs, tfm, num_frames=L, return_mask=True), bs, nw)
         l1 = make_clip_loader(UAVClipPairDataset(test_img_dir, clean_pairs, tfm, num_frames=1, single_frame=True), bs, nw)
         ma, _ = load_stage2_checkpoint_strict("uavreid_convnext_bcgg_mamba", resolve_ckpt_path(cfg, "uavreid_convnext_bcgg_mamba"), True, device)
         eg = extract_stage2_embeddings(ma, l1, device, single_frame=True)["feats"]["gasnet_1frame"]
@@ -290,11 +290,13 @@ def generate_temporal_weight_visuals(
 
     stats_rows: List[Dict[str, Any]] = []
     try:
-        ds = UAVClipPairDataset(test_img_dir, [clean_pairs[idx] for _, idx, _ in chosen_clips], tfm, num_frames=L)
+        ds = UAVClipPairDataset(
+            test_img_dir, [clean_pairs[idx] for _, idx, _ in chosen_clips], tfm, num_frames=L, return_mask=True
+        )
         for item_i, (tag, qi, desc) in enumerate(chosen_clips):
             qp = clean_pairs[qi]
-            _, a_clip, _, _, _ = ds[item_i]
-            _ = model_a(a_clip.unsqueeze(0).to(device))
+            _, a_clip, _, _, _, _, a_mask = ds[item_i]
+            _ = model_a(a_clip.unsqueeze(0).to(device), valid_mask=a_mask.unsqueeze(0).to(device))
             alpha_t = model_a.temporal_encoder.attn_pool.last_weights
             assert alpha_t is not None, "[FAIL] AttentionPooling.last_weights returned None! No fake weights allowed."
             alpha = alpha_t.squeeze(0).float().cpu().numpy()

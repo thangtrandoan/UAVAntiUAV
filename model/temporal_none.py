@@ -26,7 +26,7 @@ class TemporalNoneEncoder(nn.Module):
         self.d_model = 0
         self.d_out = 0
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, mask=None):
         # x: [B, N, d_in]
         b = x.size(0)
         empty_token = x.new_zeros((b, 0))

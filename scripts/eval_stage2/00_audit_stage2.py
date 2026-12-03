@@ -20,6 +20,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from common_stage2 import (  # noqa: E402
+    ATTR_NAMES,
     MODEL_KEYS,
     classify_sequence_origin,
     collect_env_info,
@@ -126,6 +127,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 2 Step 00: Audit Env, Dataset & Checkpoints")
     parser.add_argument("--config", type=str, default=None)
     parser.add_argument("--output-dir", type=str, default=None)
+    parser.add_argument("--processed-dir", type=str, default=None, help="Override processed dataset directory")
+    parser.add_argument("--raw-uav-dir", type=str, default=None, help="Override raw UAV-Anti-UAV video directory")
+    parser.add_argument(
+        "--dataset-only",
+        action="store_true",
+        help="Only run dataset & real FPS audit (skip env_info.json and checkpoints_manifest.*)",
+    )
     args = parser.parse_args()
 
     cfg = load_stage2_config(args.config)
@@ -134,15 +142,19 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print("=" * 80)
-    print("[INFO] 00_audit_stage2: Collecting Orin env, auditing UAV-Anti-UAV & checkpoints")
+    if args.dataset_only:
+        print("[INFO] 00_audit_stage2 (--dataset-only): Auditing UAV-Anti-UAV dataset & real FPS")
+    else:
+        print("[INFO] 00_audit_stage2: Collecting Orin env, auditing UAV-Anti-UAV & checkpoints")
     print("=" * 80)
 
-    env_info = collect_env_info()
-    write_json(env_info, out_dir / "env_info.json")
+    if not args.dataset_only:
+        env_info = collect_env_info()
+        write_json(env_info, out_dir / "env_info.json")
 
     # 1. Dataset & Real FPS Audit
-    proc_dir = resolve_path(cfg.get("processed_dir", "data/processed"))
-    raw_uav_dir = resolve_path(cfg.get("raw_uav_dir", "data/UAV-Anti-UAV"))
+    proc_dir = resolve_path(args.processed_dir or cfg.get("processed_dir", "data/processed"))
+    raw_uav_dir = resolve_path(args.raw_uav_dir or cfg.get("raw_uav_dir", "data/UAV-Anti-UAV"))
     seq_lens = [int(x) for x in cfg.get("eval", {}).get("seq_lens", [4, 8, 12, 16])]
 
     all_train = load_processed_pairs(proc_dir, split="train", clean_uav_only=False)
@@ -255,13 +267,65 @@ def main() -> None:
         + sum(v for k, v in test_orig["sequences_by_origin"].items() if k != "uav_anti_uav")
     )
 
+    pipeline_meta_path = proc_dir / "pipeline_meta.json"
+    pipeline_meta = (
+        json.loads(pipeline_meta_path.read_text(encoding="utf-8"))
+        if pipeline_meta_path.is_file()
+        else None
+    )
+
+    gap_buckets = {"1-4 frames": 0, "5-16 frames": 0, "17-64 frames": 0, ">=65 frames": 0}
+    disjoint_oc_ov = {"OV_only": 0, "OC_only": 0, "Both_OV_OC": 0, "Neither": 0}
+    attr_counts = {name: 0 for name in ATTR_NAMES.values()}
+    for p in clean_test:
+        gf = int(p["gap_frames"])
+        if gf <= 4:
+            gap_buckets["1-4 frames"] += 1
+        elif gf <= 16:
+            gap_buckets["5-16 frames"] += 1
+        elif gf <= 64:
+            gap_buckets["17-64 frames"] += 1
+        else:
+            gap_buckets[">=65 frames"] += 1
+
+        attrs = p.get("attributes") or []
+        is_ov = len(attrs) > 2 and int(attrs[2]) == 1
+        is_oc = len(attrs) > 7 and int(attrs[7]) == 1
+        if is_ov and is_oc:
+            disjoint_oc_ov["Both_OV_OC"] += 1
+        elif is_ov:
+            disjoint_oc_ov["OV_only"] += 1
+        elif is_oc:
+            disjoint_oc_ov["OC_only"] += 1
+        else:
+            disjoint_oc_ov["Neither"] += 1
+
+        for idx, name in ATTR_NAMES.items():
+            if idx < len(attrs) and int(attrs[idx]) == 1:
+                attr_counts[name] += 1
+
+    clean_test_keys = {(p["sequence_id"], int(p["event_index"])) for p in clean_test}
+    event_source_counts: Dict[str, int] = {}
+    q_test_path = proc_dir / "query_test.json"
+    if q_test_path.is_file():
+        try:
+            q_test_raw = json.loads(q_test_path.read_text(encoding="utf-8"))
+            src_counter: Counter[str] = Counter()
+            for q_item in q_test_raw:
+                key = (str(q_item.get("sequence_id", "")), int(q_item.get("event_index", -1)))
+                if key in clean_test_keys and q_item.get("event_source") is not None:
+                    src_counter[str(q_item["event_source"])] += 1
+            event_source_counts = dict(sorted(src_counter.items()))
+        except Exception:
+            event_source_counts = {}
+
     dataset_audit = {
         "processed_dir": str(proc_dir),
         "raw_uav_dir": str(raw_uav_dir),
         "clean_protocol_note": (
             f"Identified {total_non_uav_seqs} non-UAV-Anti-UAV sequences across train+test "
             "(Anti-UAV-RGBT YYYYMMDD_* + UAV123 named sequences). Primary clean benchmark excludes them "
-            "for strict UAV-Anti-UAV single-source evaluation, while 01_eval_uav_accuracy also reports the full 2630 pool for reproduction."
+            f"for strict UAV-Anti-UAV single-source evaluation, while 01_eval_uav_accuracy also reports the full {test_orig['total_pairs']} pool for reproduction."
         ),
         "train_test_sequence_overlap": len(seq_overlap),
         "train_test_identity_overlap": len(id_overlap),
@@ -273,8 +337,17 @@ def main() -> None:
         "clean_test_video_fps_distribution_hz": {str(k): int(v) for k, v in sorted(fps_hist_test_videos.items())},
         "all_event_fps_distribution_hz": {str(k): int(v) for k, v in sorted(fps_hist_all.items())},
         "clean_test_short_clip_padding": padding_stats,
+        "pipeline_meta": pipeline_meta,
+        "clean_test_gap_buckets": gap_buckets,
+        "clean_test_disjoint_oc_ov": disjoint_oc_ov,
+        "clean_test_attribute_counts": attr_counts,
+        "clean_test_event_source_counts": event_source_counts,
     }
     write_json(dataset_audit, out_dir / "dataset_audit.json")
+
+    if args.dataset_only:
+        print("[OK] Dataset-only audit complete; env_info.json and checkpoints_manifest.* left untouched.")
+        return
 
     # 2. Strict Checkpoint Manifest Audit
     ckpt_audits: List[Dict[str, Any]] = []

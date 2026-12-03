@@ -47,7 +47,7 @@ class Logger(object):
         return getattr(self.terminal, 'isatty', lambda: False)()
 
 class EvalDataset(Dataset):
-    def __init__(self, data_dir, query_json, gallery_json, transform=None, num_frames=16, crop_size=224):
+    def __init__(self, data_dir, query_json, gallery_json, transform=None, num_frames=16, crop_size=224, return_mask=False):
         self.data_dir = data_dir
         with open(query_json, 'r') as f:
             queries = json.load(f)
@@ -57,6 +57,7 @@ class EvalDataset(Dataset):
         self.transform = transform
         self.num_frames = num_frames
         self.crop_size = int(crop_size)
+        self.return_mask = bool(return_mask)
         
         g_dict = {(g['sequence_id'], g['event_index']): g for g in galleries}
         self.valid_pairs = []
@@ -79,22 +80,16 @@ class EvalDataset(Dataset):
         return len(self.valid_pairs)
         
     def _load_clip(self, folder, frames, take_last=False):
-        # (15/9) ĐỒNG BỘ frame_stride — BỎ `np.linspace` (xem train_reid.py::_load_clip).
-        # `np.linspace` làm bước thời gian hiệu dụng > frame_stride offline eval lệch
-        # với phân phối temporal lúc train và lúc infer.
-        # (22/9) COPY list — cùng bug như `UAVReIDDataset._load_clip`: dòng
-        # `frames.append(...)` bên dưới làm list TRONG `valid_pairs` phình VĨNH VIỄN.
-        # Hiện chưa gây hại vì mỗi N dùng một `EvalDataset` riêng (đọc lại JSON), nhưng
-        # nếu dùng lại MỘT dataset cho nhiều N thì đây là lỗi thật (pad tới N nhỏ rồi đọc
-        # N lớn -> toàn frame lặp). Xem md/22thg9.md §29.
         frames = list(frames)
         if len(frames) > self.num_frames:
             frames = frames[-self.num_frames:] if take_last else frames[:self.num_frames]
-        elif len(frames) < self.num_frames:
-            if len(frames) == 0:
-                return torch.zeros((self.num_frames, 3, self.crop_size, self.crop_size))
-            while len(frames) < self.num_frames:
-                frames.append(frames[-1])
+        valid_len = len(frames)
+        if valid_len == 0:
+            clip_t = torch.zeros((self.num_frames, 3, self.crop_size, self.crop_size))
+            mask_t = torch.ones(self.num_frames, dtype=torch.bool)
+            return (clip_t, mask_t) if self.return_mask else clip_t
+        while len(frames) < self.num_frames:
+            frames.append(frames[-1])
                 
         clip = []
         for fn in frames:
@@ -106,7 +101,12 @@ class EvalDataset(Dataset):
             if self.transform:
                 img = self.transform(img)
             clip.append(img)
-        return torch.stack(clip, dim=0)
+        clip_t = torch.stack(clip, dim=0)
+        if self.return_mask:
+            mask_t = torch.zeros(self.num_frames, dtype=torch.bool)
+            mask_t[:valid_len] = True
+            return clip_t, mask_t
+        return clip_t
 
     def __getitem__(self, idx):
         pair = self.valid_pairs[idx]
@@ -117,13 +117,20 @@ class EvalDataset(Dataset):
         vis_path_b = os.path.join(self.data_dir, pair['gallery_dir'], before_frames[len(before_frames)//2]) if before_frames else ""
         vis_path_a = os.path.join(self.data_dir, pair['query_dir'], after_frames[len(after_frames)//2]) if after_frames else ""
         
-        before_clip = self._load_clip(pair['gallery_dir'], before_frames, take_last=True)
-        after_clip = self._load_clip(pair['query_dir'], after_frames, take_last=False)
-        
-        pid = pair['identity_id']
-        attrs = pair.get('attributes', [])
-        seq_id = pair['sequence_id']
-        return before_clip, after_clip, pid, str(attrs), vis_path_a, vis_path_b, seq_id
+        if self.return_mask:
+            before_clip, before_mask = self._load_clip(pair['gallery_dir'], before_frames, take_last=True)
+            after_clip, after_mask = self._load_clip(pair['query_dir'], after_frames, take_last=False)
+            pid = pair['identity_id']
+            attrs = pair.get('attributes', [])
+            seq_id = pair['sequence_id']
+            return before_clip, after_clip, pid, str(attrs), vis_path_a, vis_path_b, seq_id, before_mask, after_mask
+        else:
+            before_clip = self._load_clip(pair['gallery_dir'], before_frames, take_last=True)
+            after_clip = self._load_clip(pair['query_dir'], after_frames, take_last=False)
+            pid = pair['identity_id']
+            attrs = pair.get('attributes', [])
+            seq_id = pair['sequence_id']
+            return before_clip, after_clip, pid, str(attrs), vis_path_a, vis_path_b, seq_id
 
 def draw_border(image, color, width=5):
     draw = ImageDraw.Draw(image)
@@ -302,7 +309,7 @@ def main():
             "Chạy data_pipeline trước để tạo test set + query_test.json/gallery_test.json."
         )
         
-    dataset = EvalDataset(test_dir, args.query_json, args.gallery_json, transform=transform_test, num_frames=args.num_frames, crop_size=pp_cfg['crop_size'])
+    dataset = EvalDataset(test_dir, args.query_json, args.gallery_json, transform=transform_test, num_frames=args.num_frames, crop_size=pp_cfg['crop_size'], return_mask=True)
     dataloader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
     
     # --- Setup GASNet Path ---
@@ -355,14 +362,17 @@ def main():
     print(f"Extracting features... (spaces: {', '.join(spaces)})")
     start_time = time.time()
     with torch.no_grad():
-        for i, (before, after, pids, attrs, v_q, v_g, seq_ids) in enumerate(dataloader):
+        for i, batch in enumerate(dataloader):
+            before, after, pids, attrs, v_q, v_g, seq_ids = batch[:7]
+            before_mask = batch[7].cuda() if len(batch) >= 9 else None
+            after_mask = batch[8].cuda() if len(batch) >= 9 else None
             before, after = before.cuda(), after.cuda()
             if args.backbone_only:
-                feats['backbone']['gf'].append(model(before, backbone_only=True))
-                feats['backbone']['qf'].append(model(after, backbone_only=True))
+                feats['backbone']['gf'].append(model(before, backbone_only=True, before_mask=before_mask))
+                feats['backbone']['qf'].append(model(after, backbone_only=True, before_mask=after_mask))
             else:
-                v_g_t, t_g, _ = model.extract_features(before)
-                v_q_t, t_q, _ = model.extract_features(after)
+                v_g_t, t_g, _ = model.extract_features(before, valid_mask=before_mask)
+                v_q_t, t_q, _ = model.extract_features(after, valid_mask=after_mask)
                 if 'fused' in spaces:
                     feats['fused']['gf'].append(model.head(v_g_t, t_g))
                     feats['fused']['qf'].append(model.head(v_q_t, t_q))

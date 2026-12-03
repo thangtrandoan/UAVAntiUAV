@@ -127,9 +127,10 @@ def main() -> None:
         try:
             # --- Scenario 1: kClip (Offline / Batch Clip: BS=L backbone + BS=1 temporal) ---
             clip_inp = torch.randn(L, 3, 224, 224, device=device, dtype=torch.float32)
+            ones_mask = torch.ones((1, L), device=device, dtype=torch.float32)
             for _ in range(warmup):
                 sf = bb_runner.infer(clip_inp).float().unsqueeze(0)
-                _ = tp_runner.infer(sf)
+                _ = tp_runner.infer(sf, ones_mask)
             torch.cuda.synchronize(device)
 
             bb_ms, tp_ms, tot_ms = [], [], []
@@ -137,7 +138,7 @@ def main() -> None:
                 e0.record()
                 sf = bb_runner.infer(clip_inp).float().unsqueeze(0)
                 e1.record()
-                _ = tp_runner.infer(sf)
+                _ = tp_runner.infer(sf, ones_mask)
                 e2.record()
                 torch.cuda.synchronize(device)
                 bb_ms.append(float(e0.elapsed_time(e1)))
@@ -197,7 +198,7 @@ def main() -> None:
                 gpu_in = inp_cpu_pin.to(device, non_blocking=False)
                 feat1 = bb_runner.infer(gpu_in).float()
                 ring_buf[:, -1, :].copy_(feat1)
-                emb = F.normalize(tp_runner.infer(ring_buf).float(), p=2, dim=1)
+                emb = F.normalize(tp_runner.infer(ring_buf, ones_mask).float(), p=2, dim=1)
                 sims = emb @ gallery_bank.t()
                 _, _ = torch.topk(sims, k=10, dim=1)
             torch.cuda.synchronize(device)
@@ -212,7 +213,7 @@ def main() -> None:
                 ring_buf[:, -1, :].copy_(feat1)
                 torch.cuda.synchronize(device)
                 t_b = time.perf_counter()
-                emb = F.normalize(tp_runner.infer(ring_buf).float(), p=2, dim=1)
+                emb = F.normalize(tp_runner.infer(ring_buf, ones_mask).float(), p=2, dim=1)
                 sims = emb @ gallery_bank.t()
                 vals, idxs = torch.topk(sims, k=10, dim=1)
                 _ = idxs.cpu()

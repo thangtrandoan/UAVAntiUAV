@@ -144,7 +144,11 @@ class TemporalMambaEncoder(nn.Module):
         # (frame cuối của gallery ≈ sát t1; frame đầu của query ≈ sát t2), thay vì bị trung
         # bình hoá như `mean`. Đây đúng là công thức chuẩn của Transformer (PE + attention).
         self.max_seq_len = max_seq_len
-        self.pos_embed = nn.Parameter(torch.randn(1, max_seq_len, d_model)) if use_pe else None
+        if use_pe:
+            self.pos_embed = nn.Parameter(torch.zeros(1, max_seq_len, d_model))
+            nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        else:
+            self.pos_embed = None
 
         # Pooling: 'attn' (mặc định) hoặc 'mean' (hành vi cũ)
         self.attn_pool = AttentionPooling(d_model) if pool == 'attn' else None
@@ -166,7 +170,7 @@ class TemporalMambaEncoder(nn.Module):
             nn.ReLU(inplace=True)
         )
         
-    def forward(self, x):
+    def forward(self, x, mask=None):
         # x: [B, N, d_in]
         B, N, _ = x.shape
         x = self.in_proj(x)
@@ -174,6 +178,15 @@ class TemporalMambaEncoder(nn.Module):
         # (22/9) PE — có ích khi pooling là ATTENTION (xem __init__).
         if self.pos_embed is not None:
             x = x + self.pos_embed[:, :N, :]
+
+        m = None
+        m_f = None
+        if mask is not None:
+            m = (mask.to(device=x.device, dtype=torch.float32) > 0.5).to(dtype=torch.float32)
+            has_valid = (m.sum(dim=1, keepdim=True) > 0.5).to(dtype=torch.float32)
+            m = has_valid * m + (1.0 - has_valid)
+            m_f = m.to(dtype=x.dtype).unsqueeze(-1)
+            x = x * m_f
         
         for mamba_layer, norm in zip(self.layers, self.norm_layers):
             res = x
@@ -181,6 +194,8 @@ class TemporalMambaEncoder(nn.Module):
             x_fwd = mamba_layer(x)
             x_bwd = mamba_layer(x.flip(dims=[1])).flip(dims=[1])
             x = norm(x_fwd + x_bwd + res)
+            if m_f is not None:
+                x = x * m_f
             
         # Lưu sequence features trước mean pooling (cho temporal consistency loss)
         temporal_seq = x  # [B, N, d_model]
@@ -189,7 +204,9 @@ class TemporalMambaEncoder(nn.Module):
         if self.attn_pool is not None:
             # TỔ HỢP LỒI (trọng số softmax tổng = 1) -> scale BẤT BIẾN THEO N.
             # KHÔNG nhân sqrt(N) ở đây: nhân vào tổ hợp lồi sẽ TÁI TẠO phụ thuộc N.
-            x = self.attn_pool(x)                          # [B, d_model]
+            x = self.attn_pool(x, mask=m)                  # [B, d_model]
+        elif m_f is not None:
+            x = (x * m_f).sum(dim=1) / m_f.sum(dim=1).clamp(min=1.0)
         else:
             # (29/9) BỎ `* sqrt(N)` — đây là lỗi toán, không phải lựa chọn.
             # `mean` chỉ có phương sai ~sigma^2/N khi các frame ĐỘC LẬP (iid).

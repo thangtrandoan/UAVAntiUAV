@@ -134,7 +134,7 @@ def main() -> None:
                 emb_l8[mk] = {k: v[clean_t] for k, v in embs[ck].items()}
     else:
         print("[INFO] Cache not found; extracting L=8 embeddings...")
-        loader_multi = make_clip_loader(UAVClipPairDataset(test_img_dir, clean_pairs, tfm, num_frames=L0), bs, nw)
+        loader_multi = make_clip_loader(UAVClipPairDataset(test_img_dir, clean_pairs, tfm, num_frames=L0, return_mask=True), bs, nw)
         loader_1f = make_clip_loader(UAVClipPairDataset(test_img_dir, clean_pairs, tfm, num_frames=1, single_frame=True), bs, nw)
         ckpt_a = resolve_ckpt_path(cfg, "uavreid_convnext_bcgg_mamba")
         ckpt_b = resolve_ckpt_path(cfg, "uavreid_convnext_bcgg_mean_head")
@@ -270,7 +270,7 @@ def main() -> None:
         if L == L0:
             res = results_l8["uavreid_convnext_bcgg_mamba"]
         else:
-            loader = make_clip_loader(UAVClipPairDataset(test_img_dir, clean_pairs, tfm, num_frames=L, order_mode="normal"), bs, nw)
+            loader = make_clip_loader(UAVClipPairDataset(test_img_dir, clean_pairs, tfm, num_frames=L, order_mode="normal", return_mask=True), bs, nw)
             ext = extract_stage2_embeddings(model_a, loader, device=device)["feats"]["fused"]
             res = evaluate_uav_retrieval(ext["qf"], ext["gf"], clean_pids, clean_seqs, device=device)
         rows_abl.append(
@@ -296,7 +296,7 @@ def main() -> None:
 
     for ord_mode in ("shuffle", "reverse"):
         loader = make_clip_loader(
-            UAVClipPairDataset(test_img_dir, clean_pairs, tfm, num_frames=L0, order_mode=ord_mode, shuffle_seed=seed), bs, nw
+            UAVClipPairDataset(test_img_dir, clean_pairs, tfm, num_frames=L0, order_mode=ord_mode, shuffle_seed=seed, return_mask=True), bs, nw
         )
         ext = extract_stage2_embeddings(model_a, loader, device=device)["feats"]["fused"]
         res = evaluate_uav_retrieval(ext["qf"], ext["gf"], clean_pids, clean_seqs, device=device)
@@ -327,7 +327,7 @@ def main() -> None:
         if L == L0:
             res = results_l8["uavreid_convnext_bcgg_mean_head"]
         else:
-            loader = make_clip_loader(UAVClipPairDataset(test_img_dir, clean_pairs, tfm, num_frames=L, order_mode="normal"), bs, nw)
+            loader = make_clip_loader(UAVClipPairDataset(test_img_dir, clean_pairs, tfm, num_frames=L, order_mode="normal", return_mask=True), bs, nw)
             ext = extract_stage2_embeddings(model_b, loader, device=device)["feats"]["fused"]
             res = evaluate_uav_retrieval(ext["qf"], ext["gf"], clean_pids, clean_seqs, device=device)
         rows_abl.append(

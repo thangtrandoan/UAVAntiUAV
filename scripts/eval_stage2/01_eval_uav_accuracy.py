@@ -184,7 +184,7 @@ def main() -> None:
         f"clean_uav={len(clean_pairs)} pairs ({len(set(clean_seqs))} vids) | L={L}"
     )
 
-    loader_multi = make_clip_loader(UAVClipPairDataset(test_img_dir, all_pairs, tfm, num_frames=L), bs, nw)
+    loader_multi = make_clip_loader(UAVClipPairDataset(test_img_dir, all_pairs, tfm, num_frames=L, return_mask=True), bs, nw)
     loader_1f = make_clip_loader(UAVClipPairDataset(test_img_dir, all_pairs, tfm, num_frames=1, single_frame=True), bs, nw)
 
     extracted: Dict[str, Dict[str, Any]] = {}

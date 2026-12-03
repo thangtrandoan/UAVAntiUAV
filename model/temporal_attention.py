@@ -30,7 +30,11 @@ class TemporalAttentionEncoder(nn.Module):
 
         # Positional Embedding
         self.max_seq_len = max_seq_len
-        self.pos_embed = nn.Parameter(torch.randn(1, max_seq_len, d_model)) if use_pe else None
+        if use_pe:
+            self.pos_embed = nn.Parameter(torch.zeros(1, max_seq_len, d_model))
+            nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        else:
+            self.pos_embed = None
 
         # Pooling
         self.attn_pool = AttentionPooling(d_model) if pool == 'attn' else None
@@ -54,7 +58,7 @@ class TemporalAttentionEncoder(nn.Module):
             nn.ReLU(inplace=True)
         )
 
-    def forward(self, x):
+    def forward(self, x, mask=None):
         # x: [B, N, d_in]
         B, N, _ = x.shape
         x = self.in_proj(x)
@@ -63,15 +67,28 @@ class TemporalAttentionEncoder(nn.Module):
         if self.pos_embed is not None:
             x = x + self.pos_embed[:, :N, :]
 
-        # Self-Attention layers (bidirectional tự nhiên, không cần flip)
-        x = self.transformer(x)  # [B, N, d_model]
+        m = None
+        m_f = None
+        if mask is not None:
+            m = (mask.to(device=x.device, dtype=torch.float32) > 0.5).to(dtype=torch.float32)
+            has_valid = (m.sum(dim=1, keepdim=True) > 0.5).to(dtype=torch.float32)
+            m = has_valid * m + (1.0 - has_valid)
+            m_f = m.to(dtype=x.dtype).unsqueeze(-1)
+            x = x * m_f
+            x = self.transformer(x, src_key_padding_mask=(m < 0.5))
+            x = x * m_f
+        else:
+            # Self-Attention layers (bidirectional tự nhiên, không cần flip)
+            x = self.transformer(x)  # [B, N, d_model]
 
         # Lưu sequence features trước pooling (cho temporal consistency loss)
         temporal_seq = x  # [B, N, d_model]
 
         # Pooling
         if self.attn_pool is not None:
-            x = self.attn_pool(x)                          # [B, d_model]
+            x = self.attn_pool(x, mask=m)                  # [B, d_model]
+        elif m_f is not None:
+            x = (x * m_f).sum(dim=1) / m_f.sum(dim=1).clamp(min=1.0)
         else:
             x = x.mean(dim=1)                              # [B, d_model]
 

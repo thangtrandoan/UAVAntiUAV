@@ -220,28 +220,13 @@ class UAVReIDDataset(Dataset):
         
     def _load_clip(self, folder, frames, take_last=False, n=None):
         n = n or self.num_frames
-        # (22/9) COPY list: code cũ `frames.append(...)` khi clip ngắn làm list TRONG
-        # `valid_pairs` phình ra vĩnh viễn. Với N cố định thì chỉ là rác; với N RANDOM thì
-        # thành LỖI (pad tới n=4 rồi lần sau đọc n=16 -> toàn frame lặp).
         frames = list(frames)
-        # (15/9) ĐỒNG BỘ frame_stride — BỎ `np.linspace`.
-        # `np.linspace` lấy mẫu TRẢI ĐỀU cả danh sách bước thời gian hiệu dụng
-        # = frame_stride × (len-1)/(num_frames-1)   >   frame_stride
-        # trong khi infer lấy ĐÚNG 1 frame mỗi `frame_stride` lệch phân phối temporal.
-        # Cắt CONTIGUOUS để bước thời gian giữa 2 frame liên tiếp = ĐÚNG frame_stride
-        # ở cả train và infer:
-        # - before (gallery): lấy `num_frames` frame CUỐI sát t1 (lúc mất dấu)
-        # - after  (query)  : lấy `num_frames` frame ĐẦU sát t2 (lúc tái xuất)
-        # Kết quả Y HỆT việc sinh lại data với num_before/after_frames = num_frames,
-        # nhưng KHÔNG cần chạy lại data_pipeline.py.
         if len(frames) > n:
             frames = frames[-n:] if take_last else frames[:n]
-        elif len(frames) < n:
-            if len(frames) == 0:
-                return torch.zeros((n, 3, self.crop_size, self.crop_size))
-            while len(frames) < n:
-                frames.append(frames[-1])
-                
+        valid_len = len(frames)
+        if valid_len == 0:
+            return torch.zeros((n, 3, self.crop_size, self.crop_size)), torch.ones(n, dtype=torch.bool)
+
         clip = []
         for fn in frames:
             path = os.path.join(self.data_dir, folder, fn)
@@ -252,7 +237,11 @@ class UAVReIDDataset(Dataset):
             if self.transform:
                 img = self.transform(img)
             clip.append(img)
-        return torch.stack(clip, dim=0)
+        while len(clip) < n:
+            clip.append(clip[-1])
+        valid_mask = torch.zeros(n, dtype=torch.bool)
+        valid_mask[:valid_len] = True
+        return torch.stack(clip, dim=0), valid_mask
 
     def __getitem__(self, idx):
         L = len(self.n_values)
@@ -261,13 +250,13 @@ class UAVReIDDataset(Dataset):
         pair = self.valid_pairs[k]
 
         # CÙNG một N cho gallery (before) và query (after) — bắt buộc, vì loss so sánh chúng.
-        before_clip = self._load_clip(pair['gallery_dir'], pair['gallery_frames'],
-                                      take_last=True, n=n)
-        after_clip = self._load_clip(pair['query_dir'], pair['query_frames'],
-                                     take_last=False, n=n)
+        before_clip, before_mask = self._load_clip(pair['gallery_dir'], pair['gallery_frames'],
+                                                   take_last=True, n=n)
+        after_clip, after_mask = self._load_clip(pair['query_dir'], pair['query_frames'],
+                                                 take_last=False, n=n)
         
         pid = self.id_to_idx[pair['identity_id']]
-        return before_clip, after_clip, pid
+        return before_clip, after_clip, pid, before_mask, after_mask
 
 class ReIDBatchSampler(Sampler):
     """
@@ -533,7 +522,7 @@ def main():
         for _n in args.val_n_list:
             _ds = EvalDataset(test_dir, val_query_json, val_gallery_json,
                               transform=transform_test, num_frames=_n,
-                              crop_size=pp_cfg['crop_size'])
+                              crop_size=pp_cfg['crop_size'], return_mask=True)
             val_loaders[_n] = DataLoader(
                 _ds,
                 batch_size=args.batch_size,
@@ -554,21 +543,66 @@ def main():
         print(f" --- Validation trên tập Test {tag} ---")
         model.eval()
         qf, gf, q_pids, g_pids = [], [], [], []
+        full_clips_buf, full_masks_buf = [], []
+        pad_clips_buf, pad_masks_buf = [], []
         start_t = time.time()
         with torch.no_grad():
             for batch in loader:
                 before, after, pids = batch[0], batch[1], batch[2]
                 before, after = before.cuda(), after.cuda()
-                bn_feat_g = model(before)
-                bn_feat_q = model(after)
+                before_mask = batch[7].cuda() if len(batch) >= 9 else None
+                after_mask = batch[8].cuda() if len(batch) >= 9 else None
+                bn_feat_g = model(before, before_mask=before_mask)
+                bn_feat_q = model(after, before_mask=after_mask)
                 gf.append(bn_feat_g)
                 qf.append(bn_feat_q)
                 g_pids.extend(pids.numpy())
                 q_pids.extend(pids.numpy())
+                if after_mask is not None and (len(full_clips_buf) < 8 or len(pad_clips_buf) < 8):
+                    for _c, _m in zip(after, after_mask):
+                        if bool(_m.all().item()):
+                            if len(full_clips_buf) < 8:
+                                full_clips_buf.append(_c)
+                                full_masks_buf.append(_m)
+                        else:
+                            if len(pad_clips_buf) < 8:
+                                pad_clips_buf.append(_c)
+                                pad_masks_buf.append(_m)
         qf = torch.cat(qf, dim=0)
         gf = torch.cat(gf, dim=0)
         cmc, mAP, mINP, _, _ = eval_map_cmc(qf, gf, q_pids, g_pids)
         print(f" -> Val Time: {time.time() - start_t:.2f}s | Rank-1: {cmc[0]*100:.2f}% | mAP: {mAP*100:.2f}%")
+        base_m = getattr(model, '_orig_mod', model)
+        attn_mod = getattr(getattr(base_m, 'temporal_encoder', None), 'attn_pool', None)
+        if attn_mod is not None and hasattr(base_m, 'set_temporal_attention_capture'):
+            base_m.eval()
+            base_m.set_temporal_attention_capture(True)
+            try:
+                with torch.no_grad():
+                    msg_parts = []
+                    if full_clips_buf:
+                        _fc = torch.stack(full_clips_buf, dim=0)
+                        _fm = torch.stack(full_masks_buf, dim=0)
+                        _ = base_m(_fc, before_mask=_fm)
+                        _fw = attn_mod.last_weights
+                        if _fw is not None:
+                            _std = float(_fw.std(dim=0).mean().item()) if _fw.size(0) > 1 else 0.0
+                            _s0 = [round(float(v) * 100.0, 1) for v in _fw[0].tolist()]
+                            _s1 = [round(float(v) * 100.0, 1) for v in _fw[1].tolist()] if _fw.size(0) > 1 else []
+                            msg_parts.append(f"full_std={_std:.5f} s0={_s0}% s1={_s1}%")
+                    if pad_clips_buf:
+                        _pc = torch.stack(pad_clips_buf, dim=0)
+                        _pm = torch.stack(pad_masks_buf, dim=0)
+                        _ = base_m(_pc, before_mask=_pm)
+                        _pw = attn_mod.last_weights
+                        if _pw is not None:
+                            _vmean = float(_pw[_pm].mean().item())
+                            _pmean = float(_pw[~_pm].mean().item()) if bool((~_pm).any().item()) else 0.0
+                            msg_parts.append(f"pad_valid_mean={_vmean*100:.2f}% pad_zero_mean={_pmean*100:.4f}%")
+                    if msg_parts:
+                        print("    [AttnPool Health] " + " | ".join(msg_parts))
+            finally:
+                base_m.set_temporal_attention_capture(False)
         model.train()
         return float(cmc[0]) # Trả về Rank-1
 
@@ -675,15 +709,19 @@ def main():
         
         from tqdm import tqdm
         pbar = tqdm(enumerate(dataloader), total=len(dataloader), desc=f"[{stage_name}] Epoch {epoch}", leave=False, dynamic_ncols=True)
-        for i, (before, after, pids) in pbar:
-            before, after, pids = before.cuda(), after.cuda(), pids.cuda()
+        for i, batch in pbar:
+            before, after, pids = batch[0].cuda(), batch[1].cuda(), batch[2].cuda()
+            before_mask = batch[3].cuda() if len(batch) >= 5 else None
+            after_mask = batch[4].cuda() if len(batch) >= 5 else None
             
             optim.zero_grad()
             optimizer_center.zero_grad()
             
             amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
             with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=args.use_amp):
-                (feat_b, bn_b, logit_b), (feat_a, bn_a, logit_a), (t_seq_b, t_seq_a) = model(before, after)
+                (feat_b, bn_b, logit_b), (feat_a, bn_a, logit_a), (t_seq_b, t_seq_a) = model(
+                    before, after, before_mask=before_mask, after_mask=after_mask
+                )
                 
                 # ID Loss (dùng logits)
                 loss_id = criterion_id(logit_b, pids) + criterion_id(logit_a, pids)

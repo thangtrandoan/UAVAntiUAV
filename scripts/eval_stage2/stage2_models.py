@@ -568,9 +568,17 @@ class AttentionPooling(nn.Module):
         self.capture_weights: bool = False
         self.last_weights: Optional[Tensor] = None
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, mask: Optional[Tensor] = None) -> Tensor:
         w = self.score(x).squeeze(-1)
-        a = torch.softmax(w, dim=1)
+        if mask is not None:
+            m = (mask.to(device=w.device, dtype=torch.float32) > 0.5).to(dtype=torch.float32)
+            has_valid = (m.sum(dim=1, keepdim=True) > 0.5).to(dtype=torch.float32)
+            m = has_valid * m + (1.0 - has_valid)
+            w_masked = w.float() + (1.0 - m) * (-1e4)
+            a = torch.softmax(w_masked, dim=1) * m
+            a = (a / a.sum(dim=1, keepdim=True).clamp(min=1e-6)).to(x.dtype)
+        else:
+            a = torch.softmax(w.float(), dim=1).to(x.dtype)
         if self.capture_weights:
             self.last_weights = a.detach()
         return (a.unsqueeze(-1) * x).sum(dim=1)
@@ -653,7 +661,11 @@ class TemporalMambaEncoder(nn.Module):
         self.max_seq_len = max_seq_len
 
         self.in_proj = nn.Linear(d_in, d_model)
-        self.pos_embed = nn.Parameter(torch.randn(1, max_seq_len, d_model)) if use_pe else None
+        if use_pe:
+            self.pos_embed = nn.Parameter(torch.zeros(1, max_seq_len, d_model))
+            nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        else:
+            self.pos_embed = None
         self.attn_pool = AttentionPooling(d_model) if pool == "attn" else None
         self.layers = nn.ModuleList([SimpleS6Block(d_model=d_model) for _ in range(num_layers)])
         self.norm_layers = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(num_layers)])
@@ -663,18 +675,33 @@ class TemporalMambaEncoder(nn.Module):
             nn.ReLU(inplace=True),
         )
 
-    def forward(self, x: Tensor) -> tuple[Tensor, Tensor]:
+    def forward(self, x: Tensor, mask: Optional[Tensor] = None) -> tuple[Tensor, Tensor]:
         _, N, _ = x.shape
         x = self.in_proj(x)
         if self.pos_embed is not None:
             x = x + self.pos_embed[:, :N, :]
+        m = None
+        m_f = None
+        if mask is not None:
+            m = (mask.to(device=x.device, dtype=torch.float32) > 0.5).to(dtype=torch.float32)
+            has_valid = (m.sum(dim=1, keepdim=True) > 0.5).to(dtype=torch.float32)
+            m = has_valid * m + (1.0 - has_valid)
+            m_f = m.to(dtype=x.dtype).unsqueeze(-1)
+            x = x * m_f
         for mamba_layer, norm in zip(self.layers, self.norm_layers):
             res = x
             x_fwd = mamba_layer(x)
             x_bwd = mamba_layer(x.flip(dims=[1])).flip(dims=[1])
             x = norm(x_fwd + x_bwd + res)
+            if m_f is not None:
+                x = x * m_f
         temporal_seq = x
-        pooled = self.attn_pool(x) if self.attn_pool is not None else x.mean(dim=1)
+        if self.attn_pool is not None:
+            pooled = self.attn_pool(x, mask=m)
+        elif m_f is not None:
+            pooled = (x * m_f).sum(dim=1) / m_f.sum(dim=1).clamp(min=1.0)
+        else:
+            pooled = x.mean(dim=1)
         return self.out_mlp(pooled), temporal_seq
 
 
@@ -693,7 +720,11 @@ class TemporalAttentionEncoder(nn.Module):
     ):
         super().__init__()
         self.in_proj = nn.Linear(d_in, d_model)
-        self.pos_embed = nn.Parameter(torch.randn(1, max_seq_len, d_model)) if use_pe else None
+        if use_pe:
+            self.pos_embed = nn.Parameter(torch.zeros(1, max_seq_len, d_model))
+            nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        else:
+            self.pos_embed = None
         self.attn_pool = AttentionPooling(d_model) if pool == "attn" else None
         enc_layer = nn.TransformerEncoderLayer(
             d_model=d_model, nhead=num_heads, dim_feedforward=d_model * 4,
@@ -706,14 +737,30 @@ class TemporalAttentionEncoder(nn.Module):
             nn.ReLU(inplace=True),
         )
 
-    def forward(self, x: Tensor) -> tuple[Tensor, Tensor]:
+    def forward(self, x: Tensor, mask: Optional[Tensor] = None) -> tuple[Tensor, Tensor]:
         _, N, _ = x.shape
         x = self.in_proj(x)
         if self.pos_embed is not None:
             x = x + self.pos_embed[:, :N, :]
-        x = self.transformer(x)
+        m = None
+        m_f = None
+        if mask is not None:
+            m = (mask.to(device=x.device, dtype=torch.float32) > 0.5).to(dtype=torch.float32)
+            has_valid = (m.sum(dim=1, keepdim=True) > 0.5).to(dtype=torch.float32)
+            m = has_valid * m + (1.0 - has_valid)
+            m_f = m.to(dtype=x.dtype).unsqueeze(-1)
+            x = x * m_f
+            x = self.transformer(x, src_key_padding_mask=(m < 0.5))
+            x = x * m_f
+        else:
+            x = self.transformer(x)
         temporal_seq = x
-        pooled = self.attn_pool(x) if self.attn_pool is not None else x.mean(dim=1)
+        if self.attn_pool is not None:
+            pooled = self.attn_pool(x, mask=m)
+        elif m_f is not None:
+            pooled = (x * m_f).sum(dim=1) / m_f.sum(dim=1).clamp(min=1.0)
+        else:
+            pooled = x.mean(dim=1)
         return self.out_mlp(pooled), temporal_seq
 
 
@@ -782,9 +829,17 @@ class Stage2UAVReIDNet(nn.Module):
         g, fs = self.backbone(x)
         return torch.cat([g, fs], dim=-1).view(B, N, -1)
 
-    def forward_all_spaces(self, clips: Tensor) -> Dict[str, Tensor]:
+    def forward_all_spaces(self, clips: Tensor, valid_mask: Optional[Tensor] = None) -> Dict[str, Tensor]:
         seq_feats = self.extract_clip_visual(clips)
-        visual_mean = seq_feats.mean(dim=1)
+        m = None
+        if valid_mask is not None:
+            m = (valid_mask.to(device=seq_feats.device, dtype=torch.float32) > 0.5).to(dtype=torch.float32)
+            has_valid = (m.sum(dim=1, keepdim=True) > 0.5).to(dtype=torch.float32)
+            m = has_valid * m + (1.0 - has_valid)
+            m_f = m.to(dtype=seq_feats.dtype).unsqueeze(-1)
+            visual_mean = (seq_feats * m_f).sum(dim=1) / m_f.sum(dim=1).clamp(min=1.0)
+        else:
+            visual_mean = seq_feats.mean(dim=1)
         if self.temporal_encoder is None:
             fused = self.head(visual_mean, None)
             return {
@@ -792,7 +847,7 @@ class Stage2UAVReIDNet(nn.Module):
                 "fused": fused,
                 "pre_bn": visual_mean,
             }
-        temporal_token, _ = self.temporal_encoder(seq_feats)
+        temporal_token, _ = self.temporal_encoder(seq_feats, mask=m)
         pre_bn = torch.cat([visual_mean, temporal_token], dim=-1)
         fused = self.head(visual_mean, temporal_token)
         return {
@@ -802,12 +857,20 @@ class Stage2UAVReIDNet(nn.Module):
             "fused": fused,
         }
 
-    def forward(self, clips: Tensor) -> Tensor:
+    def forward(self, clips: Tensor, valid_mask: Optional[Tensor] = None) -> Tensor:
         seq_feats = self.extract_clip_visual(clips)
-        visual_mean = seq_feats.mean(dim=1)
+        m = None
+        if valid_mask is not None:
+            m = (valid_mask.to(device=seq_feats.device, dtype=torch.float32) > 0.5).to(dtype=torch.float32)
+            has_valid = (m.sum(dim=1, keepdim=True) > 0.5).to(dtype=torch.float32)
+            m = has_valid * m + (1.0 - has_valid)
+            m_f = m.to(dtype=seq_feats.dtype).unsqueeze(-1)
+            visual_mean = (seq_feats * m_f).sum(dim=1) / m_f.sum(dim=1).clamp(min=1.0)
+        else:
+            visual_mean = seq_feats.mean(dim=1)
         if self.temporal_encoder is None:
             return self.head(visual_mean, None)
-        temporal_token, _ = self.temporal_encoder(seq_feats)
+        temporal_token, _ = self.temporal_encoder(seq_feats, mask=m)
         return self.head(visual_mean, temporal_token)
 
     @torch.no_grad()
@@ -836,9 +899,17 @@ class Stage2TemporalWrapper(nn.Module):
         self.temporal_encoder = copy.deepcopy(uav_model.temporal_encoder).cpu().eval()
         self.head = copy.deepcopy(uav_model.head).cpu().eval()
 
-    def forward(self, seq_feats: Tensor) -> Tensor:
-        visual_feat = seq_feats.mean(dim=1)
-        temporal_token, _ = self.temporal_encoder(seq_feats)
+    def forward(self, seq_feats: Tensor, valid_mask: Optional[Tensor] = None) -> Tensor:
+        m = None
+        if valid_mask is not None:
+            m = (valid_mask.to(device=seq_feats.device, dtype=torch.float32) > 0.5).to(dtype=torch.float32)
+            has_valid = (m.sum(dim=1, keepdim=True) > 0.5).to(dtype=torch.float32)
+            m = has_valid * m + (1.0 - has_valid)
+            m_f = m.to(dtype=seq_feats.dtype).unsqueeze(-1)
+            visual_feat = (seq_feats * m_f).sum(dim=1) / m_f.sum(dim=1).clamp(min=1.0)
+        else:
+            visual_feat = seq_feats.mean(dim=1)
+        temporal_token, _ = self.temporal_encoder(seq_feats, mask=m)
         bn_feat = self.head(visual_feat, temporal_token)
         return F.normalize(bn_feat, p=2, dim=1)
 

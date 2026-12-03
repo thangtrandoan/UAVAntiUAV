@@ -59,11 +59,23 @@ class AttentionPooling(nn.Module):
         # và `classifier` ở `ReIDHead` — nên zero-init này KHÔNG bị ghi đè.)
         nn.init.zeros_(self.score[-1].weight)
         nn.init.zeros_(self.score[-1].bias)
+        self.capture_weights = False
+        self.last_weights = None
 
-    def forward(self, x):
+    def forward(self, x, mask=None):
         # x: [B, N, D] -> [B, D]
         w = self.score(x).squeeze(-1)             # [B, N]
-        a = torch.softmax(w, dim=1)               # [B, N], tổng = 1 theo N
+        if mask is not None:
+            m = (mask.to(device=w.device, dtype=torch.float32) > 0.5).to(dtype=torch.float32)
+            has_valid = (m.sum(dim=1, keepdim=True) > 0.5).to(dtype=torch.float32)
+            m = has_valid * m + (1.0 - has_valid)
+            w_masked = w.float() + (1.0 - m) * (-1e4)
+            a = torch.softmax(w_masked, dim=1) * m
+            a = (a / a.sum(dim=1, keepdim=True).clamp(min=1e-6)).to(x.dtype)
+        else:
+            a = torch.softmax(w.float(), dim=1).to(x.dtype)  # [B, N], tổng = 1 theo N
+        if self.capture_weights:
+            self.last_weights = a.detach()
         return (a.unsqueeze(-1) * x).sum(dim=1)   # [B, D] tổ hợp lồi
 
 

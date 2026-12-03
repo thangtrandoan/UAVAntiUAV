@@ -43,7 +43,10 @@ def _extract_trt_embeddings(
     device: torch.device,
 ) -> Dict[str, torch.Tensor]:
     q_list, g_list = [], []
-    for b_clip, a_clip, _, _, _ in loader:
+    for batch in loader:
+        b_clip, a_clip = batch[0], batch[1]
+        b_mask = batch[5].to(device, non_blocking=True) if len(batch) >= 7 else None
+        a_mask = batch[6].to(device, non_blocking=True) if len(batch) >= 7 else None
         B, N, C, H, W = b_clip.shape
         # Backbone TRT executes in chunks <= 16 images (max_bs_backbone=16)
         b_flat = b_clip.view(B * N, C, H, W).to(device, non_blocking=True)
@@ -58,8 +61,12 @@ def _extract_trt_embeddings(
 
         g_seq = _run_bb_chunks(b_flat)
         q_seq = _run_bb_chunks(a_flat)
-        g_emb = tp_runner.infer(g_seq).float().clone().cpu()
-        q_emb = tp_runner.infer(q_seq).float().clone().cpu()
+        if b_mask is None:
+            b_mask = torch.ones((B, N), device=device, dtype=torch.float32)
+        if a_mask is None:
+            a_mask = torch.ones((B, N), device=device, dtype=torch.float32)
+        g_emb = tp_runner.infer(g_seq, b_mask).float().clone().cpu()
+        q_emb = tp_runner.infer(q_seq, a_mask).float().clone().cpu()
         g_list.append(g_emb)
         q_list.append(q_emb)
     return {"qf": torch.cat(q_list, dim=0), "gf": torch.cat(g_list, dim=0)}
@@ -102,7 +109,7 @@ def main() -> None:
     clean_pairs = load_processed_pairs(proc_dir, split="test", clean_uav_only=True)
     clean_pids = np.array([p["identity_id"] for p in clean_pairs], dtype=np.int64)
     clean_seqs = [p["sequence_id"] for p in clean_pairs]
-    loader = make_clip_loader(UAVClipPairDataset(proc_dir / "test", clean_pairs, tfm, num_frames=L), bs, nw)
+    loader = make_clip_loader(UAVClipPairDataset(proc_dir / "test", clean_pairs, tfm, num_frames=L, return_mask=True), bs, nw)
 
     ckpt_a = resolve_ckpt_path(cfg, "uavreid_convnext_bcgg_mamba")
     reset_gpu_memory(device)
