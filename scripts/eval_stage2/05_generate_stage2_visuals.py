@@ -429,10 +429,10 @@ def generate_stage2_charts(out_root: Path, out_dir: Path, dpi: int) -> None:
     if ocov_csv.is_file():
         df_o = pd.read_csv(ocov_csv)
         groups = [
-            ("OV_only", "Chỉ Out-of-View"),
-            ("OC_only", "Chỉ Occlusion"),
-            ("Both_OV_OC", "Cả OV + OC"),
-            ("Neither", "Không có OV/OC"),
+            ("OV_only", "Chỉ PO\n(Che khuất 1 phần)"),
+            ("OC_only", "Chỉ IV\n(Biến thiên ánh sáng)"),
+            ("Both_OV_OC", "Cả PO + IV"),
+            ("Neither", "Không có PO/IV"),
         ]
         labels = []
         for gk, gdisp in groups:
@@ -451,7 +451,7 @@ def generate_stage2_charts(out_root: Path, out_dir: Path, dpi: int) -> None:
         ax.set_xticks(x)
         ax.set_xticklabels(labels, fontsize=9.5)
         ax.set_ylabel("Rank-1 (%)", fontsize=11, fontweight="bold")
-        ax.set_title("Độ chính xác Rank-1 theo 4 nhóm thuộc tính Che khuất & Mất tầm nhìn", fontsize=12, fontweight="bold")
+        ax.set_title("Độ chính xác Rank-1 theo 4 nhóm thuộc tính Che khuất một phần (PO) & Biến thiên ánh sáng (IV)", fontsize=11, fontweight="bold")
         ax.set_ylim(0, 100)
         ax.grid(axis="y", linestyle="--", alpha=0.4)
         ax.legend(fontsize=9)

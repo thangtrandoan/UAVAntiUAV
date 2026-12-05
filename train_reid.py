@@ -636,6 +636,11 @@ def main():
     # (1/10) Kien truc backbone phai khop luc train. Opt-in: thieu key = DINOv3 goc.
     _econvnext = bool(tc.get('econvnext', False))
     _gate = tc.get('gate', None)
+    # Thi nghiem doi chung khoi tao Giai doan 1: 'gasnet' (VRU, mac dinh) | 'dinov3' (goc).
+    _init_from = str(tc.get('init_from', 'gasnet')).lower()
+    # Pha 1 dong bang: 'all' (mac dinh) | 'convnext' (chi xuong song ConvNeXt).
+    _freeze_scope = str(tc.get('stage1_freeze_scope', 'all')).lower()
+    print(f"  Khoi tao backbone: {_init_from} | Pha 1 dong bang: {_freeze_scope}")
     print(f"  Kien truc backbone: {'E-ConvNeXt (II)' if _econvnext else 'DINOv3 goc'} | Gate: {(_gate or 'auto/rga').upper()}")
     model = UAVReIDNet(
         econvnext=_econvnext,
@@ -647,6 +652,8 @@ def main():
         temporal_pe=bool(tc.get('temporal_pe', True)),
         temporal_type=tc.get('temporal_type', 'mamba'),
         gate=_gate,
+        init_from=_init_from,
+        freeze_scope=_freeze_scope,
     )
     print(f" Temporal encoder: type={tc.get('temporal_type', 'mamba')}, pool={tc.get('temporal_pool', 'attn')}, pe={bool(tc.get('temporal_pe', True))}")
     model.cuda()
@@ -998,7 +1005,12 @@ def main():
         for name, param in model.backbone.named_parameters():
             if not param.requires_grad:
                 continue
-            if "convnext_backbone" in name and any(t in name for t in NEW_TAGS):
+            if _init_from == 'dinov3' and not ("convnext_backbone" in name):
+                # Doi chung: ga1-4, fs1-2, bnneck, classifier deu KHOI TAO NGAU NHIEN
+                # (khong co trong so VRU) -> lr cua nhom moi (lr_temporal), chi
+                # loi ConvNeXt moi chay lr_backbone (1e-5).
+                new_module_params.append(param)
+            elif "convnext_backbone" in name and any(t in name for t in NEW_TAGS):
                 new_module_params.append(param)
             # convnext_backbone + ga1-4 + fs1-2 đều có weights từ GASNet đã train VRU
             # thuộc nhóm pretrained (lr thấp 1e-5, fine-tune nhẹ lên domain UAV)

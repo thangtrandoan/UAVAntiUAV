@@ -111,7 +111,7 @@ def run_extract(args: argparse.Namespace) -> None:
     c_oov = oov_cands[0]
 
     chosen_clips = [
-        ("padded_short_clip", c_padded, "Clip ngắn bị đệm lặp (AttentionPooling tự giảm trọng số khung đệm)"),
+        ("padded_short_clip", c_padded, "Clip ngắn bị đệm lặp (AttentionPooling loại khung đệm và phân bổ theo nội dung)"),
         ("full_blur_occlusion", c_blur, "Clip đủ khung có Motion Blur + Occlusion"),
         ("full_out_of_view", c_oov, "Clip đủ khung sau sự kiện Out-of-View"),
     ]

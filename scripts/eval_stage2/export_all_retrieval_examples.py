@@ -28,21 +28,21 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT_DIR = SCRIPT_DIR.parents[1]
 
 ATTR_NAMES: Dict[int, str] = {
-    0: "Fast Motion",
-    1: "Background Clutter",
-    2: "Out-of-View",
-    3: "Illumination Variation",
-    4: "Viewpoint Change",
-    5: "Scale Variation",
-    6: "Deformation",
-    7: "Occlusion",
+    0: "Camera Motion",
+    1: "Viewpoint Changes",
+    2: "Partial Occlusion",
+    3: "Full Occlusion",
+    4: "Out-of-View",
+    5: "Rotation",
+    6: "Similar Distractors",
+    7: "Illumination Variations",
     8: "Motion Blur",
-    9: "Low Resolution",
-    10: "Camera Motion",
-    11: "Thermal Crossover",
-    12: "Night-time",
-    13: "Fake UAV",
-    14: "Zoom",
+    9: "Partial Target Information",
+    10: "Small Object",
+    11: "Fast Motion",
+    12: "Scale Variations",
+    13: "Aspect Ratio Variations",
+    14: "Video Length",
 }
 
 FOLDER_SPECS: List[Tuple[str, str]] = [

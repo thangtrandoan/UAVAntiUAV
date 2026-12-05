@@ -34,8 +34,17 @@ class UAVReIDNet(nn.Module):
                  backbone='resnet50_ibn', temporal_pool='attn', temporal_pe=True,
                  temporal_type='mamba', econvnext=False, gate=None,
                  gate_hidden=None, gate_groups=None, gate_kernel=None,
-                 gate_channel_kernel=None, gate_inject_value=None):
+                 gate_channel_kernel=None, gate_inject_value=None,
+                 init_from='gasnet', freeze_scope='all'):
         super().__init__()
+        # init_from: 'gasnet' = nạp trọng số GASNet (VRU) như cũ;
+        #            'dinov3' = BỎ QUA checkpoint GASNet, backbone lấy DINOv3 ConvNeXt-S gốc
+        #            (HF), còn BCGG/OSBlockFS/... khởi tạo ngẫu nhiên (thí nghiệm đối chứng).
+        # freeze_scope: 'all' = đóng băng cả GASNet (cũ); 'convnext' = chỉ đóng băng
+        #            xương sống ConvNeXt, các khối ga*/fs*/bnneck vẫn học.
+        self.init_from = (init_from or 'gasnet').lower()
+        self.freeze_scope = (freeze_scope or 'all').lower()
+        self._freeze_mode = 'none'
         
         self.temporal_type = (temporal_type or 'mamba').lower()
         
@@ -48,6 +57,9 @@ class UAVReIDNet(nn.Module):
         if HAS_GASNET:
             state_dict = None
             has_gasnet_ckpt = bool(gasnet_weights_path and os.path.exists(gasnet_weights_path))
+            if self.init_from == 'dinov3':
+                has_gasnet_ckpt = False
+                print("  [init_from=dinov3] BỎ QUA checkpoint GASNet/VRU; dùng DINOv3 ConvNeXt-S gốc.")
             if has_gasnet_ckpt:
                 raw_ckpt = torch.load(gasnet_weights_path, map_location='cpu')
                 if isinstance(raw_ckpt, dict) and 'model_state_dict' in raw_ckpt:
@@ -111,6 +123,9 @@ class UAVReIDNet(nn.Module):
                     gate_inject_value=eff_inject,
                 )
             except Exception as e:
+                if self.init_from == 'dinov3':
+                    # Đối chứng: tuyệt đối không được âm thầm rơi về random init.
+                    raise RuntimeError(f"Không tải được DINOv3 gốc (HF): {e}") from e
                 if not has_gasnet_ckpt:
                     print(f" ⚠️ Không tải được pretrained backbone online ({e}); khởi tạo kiến trúc với use_pretrained=False.")
                     self.backbone = GASNet(
@@ -155,6 +170,8 @@ class UAVReIDNet(nn.Module):
                     print(" ❌ CẢNH BÁO NGHIÊM TRỌNG: convnext_backbone KHÔNG được load từ gasnet weights!")
                     print("    Kiểm tra: 1) file gasnet_weights có phải train với backbone dinov3_convnext?")
                     print("              2) config paths.gasnet_weights trỏ đúng file .pth?")
+            elif self.init_from == 'dinov3':
+                pass
             else:
                 print(f" Cảnh báo: Không tìm thấy pre-trained weights tại {gasnet_weights_path}")
             self.backbone.return_raw_features_eval = True
@@ -205,15 +222,25 @@ class UAVReIDNet(nn.Module):
         
     def freeze_backbone(self):
         """Đóng băng trọng số của Visual Backbone."""
+        if self.freeze_scope == 'convnext' and hasattr(self.backbone, 'convnext_backbone'):
+            print("  Freezing ConvNeXt trunk ONLY (ga*/fs*/bnneck vẫn học)...")
+            for param in self.backbone.parameters():
+                param.requires_grad = True
+            for param in self.backbone.convnext_backbone.parameters():
+                param.requires_grad = False
+            self._freeze_mode = 'convnext'
+            return
         print("  Freezing Visual Backbone...")
         for param in self.backbone.parameters():
             param.requires_grad = False
+        self._freeze_mode = 'all'
             
     def unfreeze_backbone(self):
         """Mở băng trọng số của Visual Backbone (để end-to-end fine-tuning)."""
         print(" Unfreezing Visual Backbone...")
         for param in self.backbone.parameters():
             param.requires_grad = True
+        self._freeze_mode = 'none'
             
     def set_temporal_attention_capture(self, enabled: bool) -> None:
         ap = getattr(self.temporal_encoder, 'attn_pool', None) if self.temporal_encoder is not None else None
@@ -230,11 +257,17 @@ class UAVReIDNet(nn.Module):
         clips = clips.view(B * N, C, H, W).contiguous(memory_format=torch.channels_last)
         
         # Switch mode dựa vào tình trạng frozen để BN layer xử lý cho đúng
-        if not next(self.backbone.parameters()).requires_grad:
+        mode = getattr(self, '_freeze_mode', None)
+        if mode is None or (mode == 'none' and not next(self.backbone.parameters()).requires_grad):
+            mode = 'all' if not next(self.backbone.parameters()).requires_grad else 'none'
+        if mode == 'all':
             self.backbone.eval()
+        elif mode == 'convnext':
+            # Trunk đóng băng: giữ eval; ga*/fs*/bnneck vẫn ở train() để học + cập nhật BN
+            self.backbone.convnext_backbone.eval()
             
-        # Tiết kiệm memory bằng cách không track gradient nếu đang freeze
-        grad_enabled = next(self.backbone.parameters()).requires_grad and self.training
+        # Tiết kiệm memory bằng cách không track gradient nếu đang freeze toàn bộ
+        grad_enabled = (mode != 'all') and self.training
         with torch.set_grad_enabled(grad_enabled):
             feats = self.backbone(clips) 
             
